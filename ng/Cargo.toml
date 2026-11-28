@@ -8,9 +8,10 @@ members = [
     "rbs-driver",
     "rbs-viz",
 ]
-# Standalone spike crate (PR #21): its own [workspace] table, not a member.
-# Excluded so the root workspace never tries to adopt it.
-exclude = ["spikes/faer-lu", "spikes/nearfold"]
+# Standalone crates with their own [workspace] table, not members: the
+# spikes (PR #21 and A0.5) and the learning-track toys (docs/learn/).
+# Excluded so the root workspace never tries to adopt them.
+exclude = ["spikes/faer-lu", "spikes/nearfold", "learn"]
 
 [workspace.package]
 version = "0.1.0"

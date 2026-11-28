@@ -1,0 +1,15 @@
+[package]
+name = "learn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Toys written by the owner while following docs/learn/ (not part of the ng workspace)."
+
+# Standalone: not a member of the ng workspace (see `exclude` in ../Cargo.toml).
+[workspace]
+
+[dependencies]
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
