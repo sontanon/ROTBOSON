@@ -6,7 +6,7 @@ Resume from here. The curriculum and format are in `README.md`.
 
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
-| 1 | Physics, finite differences, order | written | Q1–2 answered, Q3–4 pending | not started | in lesson | no |
+| 1 | Physics, finite differences, order | written | all answered | not started | in lesson | no |
 | 2 | Newton | – | – | – | – | no |
 | 3 | Mapped grids, compactification | – | – | – | – | no |
 | 4 | Folds and continuation | – | – | – | – | no |
@@ -45,7 +45,16 @@ session.
     (zero eigenvalue along the branch tangent). Also: just below ω_min there
     are zero solutions, not two. Used the scalar model x² = ω − ω_min, whose
     Jacobian 2x = ±2√(ω − ω_min) → 0. Revisit in module 4.
-  - Q3, Q4: (pending)
+  - Q3 (order): 16x smaller error (~6e-10): correct. Tolerance reason given
+    as roundoff: **not the main cause** (errors in that test are ~1e-3, far
+    above roundoff). Corrected: higher-order terms C h^p + D h^(p+2) (not yet
+    asymptotic), one-sided boundary rows in the "global" max, and the test
+    keeps n = 96 fixed so halving h halves the domain (different max|f'''|).
+  - Q4 (Rust): recalled the idea of disjoint borrows but not the name.
+    Given: `split_at_mut`, `chunks_exact_mut`, and `get_disjoint_mut`
+    (stable in Rust 1.86, above the workspace MSRV of 1.85).
+  - Owner has opinions on rbs-core keeping C conventions vs idiomatic Rust;
+    wants to discuss (feeds the A1 design, module 3).
 - Toy: (pending) periodic sin(x) derivative at orders 2 and 4, error table,
   order test, roundoff floor at large n.
 - Struggled with: "two solutions" vs "merging solutions" as the cause of
