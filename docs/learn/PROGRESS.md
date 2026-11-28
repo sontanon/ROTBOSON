@@ -67,3 +67,22 @@ session.
   give hints on request; review like a PR.
 - Modules 1 and 2 may go fast if the answers are solid.
 - Commit lessons and toys to the tutoring branch; open a PR only when asked.
+
+## Owner's rbs-core critique (2026-11-28): input for the A1 design
+
+The owner read `rbs-core` and wants it made idiomatic, since it is the core
+of the project. Points raised, with the tutor's classification:
+(a) keep for now, (b) fix any time, (c) decide in the A1 design (module 3).
+
+| Point | Class | Agreed direction |
+|---|---|---|
+| `Grid2d::new` panics | (c) | `Result<Grid2d, GridError>`, "parse, don't validate": fields stay private, so a constructed grid is valid forever; only the config loader handles the error, with `?`. Keep `debug_assert!` in `idx` (hot path). |
+| `uf` cast helper in `grid.rs:7` | (b) | Redundant: `ng/Cargo.toml` already allows `cast_precision_loss`. Delete it. |
+| `FieldSet` indexed by bare `usize` | (b) | `enum Field` + `Index<Field>`/`IndexMut<Field>`; a named disjoint-borrow view built with `chunks_exact_mut`. **Keep** the contiguous buffer: Newton and the linear solver need one flat vector (+ ξ). |
+| `diff*` free functions with `order: u32`, `Parity`, `out: &mut [f64]` | (c) | An operator value built once (grid + order) instead of five free functions; `enum Order`. The `out` parameter is fine (allocation-free, declared in the signature); maybe add a returning convenience. Parity is always `Even` in production (`assembly.rs:11`). |
+| Stencil weights live twice | (c) | `diff.rs` hand-written weights feed the **residual**; `stencils.rs` tables feed the **Jacobian** (`assembly.rs:529`). One source of stencil data for both. Guarded today by `assembly.rs:1383` (J vs finite-difference of F), which documents an O(h⁴) gap from the order+2 regularization terms. |
+| Rayon | later | Derivative sweeps are parallel over ρ rows (`par_chunks_mut(nz)`); likely memory-bound, measure first. |
+
+Refactors must keep the C parity tests green; they are the safety net.
+Mapped grids (module 3) will reshape the derivative API, so design (c) items
+there, not before.
