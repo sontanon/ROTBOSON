@@ -6,7 +6,7 @@ Resume from here. The curriculum and format are in `README.md`.
 
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
-| 1 | Physics, finite differences, order | written | asked, not answered | not started | in lesson | no |
+| 1 | Physics, finite differences, order | written | Q1–2 answered, Q3–4 pending | not started | in lesson | no |
 | 2 | Newton | – | – | – | – | no |
 | 3 | Mapped grids, compactification | – | – | – | – | no |
 | 4 | Folds and continuation | – | – | – | – | no |
@@ -31,10 +31,25 @@ session.
 - Check questions: eigenvalue/pin row; counting stars at ω = 0.70 and 0.60 on
   the fold figure; order-4 error at h/2 and the 0.35 tolerance in
   `diff.rs:792`; borrowing two fields at once.
-- Answers: (pending)
+- Answers:
+  - Q1 (eigenvalue): correct. ω is an extra unknown; the pin row is the extra
+    equation that keeps the system square; fixing both overdetermines it.
+    Tutor added: the pin also removes the amplitude-scaling freedom (ψ → cψ),
+    which is what would otherwise make the Jacobian singular. Preview of
+    module 6.
+  - Q2 (fold): counts correct (one star at 0.70 on the branch shown, none at
+    0.60). Good instinct that the branch may come back later (spiral; not
+    computed for l=1 in this repo). **Misconception corrected:** said "two
+    solutions make the problem singular". Two well-separated solutions are
+    each fine; singularity comes from the two solutions *merging* at the fold
+    (zero eigenvalue along the branch tangent). Also: just below ω_min there
+    are zero solutions, not two. Used the scalar model x² = ω − ω_min, whose
+    Jacobian 2x = ±2√(ω − ω_min) → 0. Revisit in module 4.
+  - Q3, Q4: (pending)
 - Toy: (pending) periodic sin(x) derivative at orders 2 and 4, error table,
   order test, roundoff floor at large n.
-- Struggled with: (nothing yet)
+- Struggled with: "two solutions" vs "merging solutions" as the cause of
+  singularity at a fold.
 
 ## Notes for the tutor
 
