@@ -6,7 +6,7 @@ Resume from here. The curriculum and format are in `README.md`.
 
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
-| 1 | Physics, finite differences, order | written | all answered | not started | in lesson | no |
+| 1 | Physics, finite differences, order | written | all answered | first draft reviewed | in lesson | no |
 | 2 | Newton | – | – | – | – | no |
 | 3 | Mapped grids, compactification | – | – | – | – | no |
 | 4 | Folds and continuation | – | – | – | – | no |
@@ -55,8 +55,18 @@ session.
     (stable in Rust 1.86, above the workspace MSRV of 1.85).
   - Owner has opinions on rbs-core keeping C conventions vs idiomatic Rust;
     wants to discuss (feeds the A1 design, module 3).
-- Toy: (pending) periodic sin(x) derivative at orders 2 and 4, error table,
-  order test, roundoff floor at large n.
+- Toy, first review (2026-11-28): `ng/learn/src/fd.rs` + `examples/m01_sin.rs`.
+  Works: observed orders 2.000 / 4.000; order-4 floor ~1e-13 at h ~ 1.5e-3,
+  order-2 floor at h ~ 1e-5, then slope -1 (eps/h): matches lesson 2.4.
+  Good: `DiffOrder` enum, stencil as `&[(i64, f64)]` data, `rem_euclid` wrap,
+  `from_function` with a generic `F: Fn(f64) -> f64`, `Option` for the previous
+  row in the table. Feedback given: test asserts nothing (step 5 missing);
+  grid takes `n` and `dx` independently (inconsistent state possible: take the
+  length); `DiffOrder` should derive `Copy` and own its stencil; i64/usize
+  casts (use `wrapping_add_signed`, or allow `cast_precision_loss` in
+  Cargo.toml as `ng` does); clippy pedantic fails (16 lints); no doc comments;
+  mean error vs max error; move the error measurement into the library so
+  test and example share it. Asked to interpret the roundoff rows.
 - Struggled with: "two solutions" vs "merging solutions" as the cause of
   singularity at a fold.
 
