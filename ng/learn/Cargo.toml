@@ -10,6 +10,8 @@ description = "Toys written by the owner while following docs/learn/ (not part o
 
 [dependencies]
 
+# Default clippy lints only. `pedantic` (used in the ng workspace) is left out
+# here on purpose: the toys are for the numerics and the API design, not for
+# lint paperwork. See docs/learn/01-physics-and-finite-differences.md.
 [lints.clippy]
 all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }

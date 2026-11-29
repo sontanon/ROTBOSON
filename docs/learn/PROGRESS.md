@@ -67,6 +67,18 @@ session.
   Cargo.toml as `ng` does); clippy pedantic fails (16 lints); no doc comments;
   mean error vs max error; move the error measurement into the library so
   test and example share it. Asked to interpret the roundoff rows.
+- Owner's response (2026-11-28): skips the order test (same content as the
+  example: accepted) and doc-comment polish; read the floors correctly
+  (order 4 at h ~ 1.5e-3, order 2 at h ~ 1e-5). Wants **discussion over
+  paperwork**: adjust the format accordingly (fewer polish tasks, more design
+  talk). `ng/learn` lints relaxed to default clippy (no pedantic).
+- Discussion topics opened: (1) integer types and casts for stencil offsets;
+  (2) panics vs `Result` in constructors; (3) allocate-and-return vs write into
+  a caller buffer. Benchmark run for (3), 4th-order periodic d/dx, ns/point,
+  same at n = 1e3..1e6: alloc + rem_euclid 3.5; into + rem_euclid 4.5;
+  ghosts + `windows(5)` into buffer 0.28; same but allocating 0.31.
+  Lesson: the per-access modulo costs ~15x; allocation ~10% (allocator reuses
+  the freed block in a loop). These feed the A1 core API.
 - Struggled with: "two solutions" vs "merging solutions" as the cause of
   singularity at a fold.
 
