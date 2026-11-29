@@ -7,7 +7,7 @@ Resume from here. The curriculum and format are in `README.md`.
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
 | 1 | Physics, finite differences, order | written | all answered | final (73941e6) | in lesson + discussion | yes, pending owner's read of the final code |
-| 2 | Newton | – | – | – | – | no |
+| 2 | Newton | written | asked | not started | in lesson | no |
 | 3 | Mapped grids, compactification | – | – | – | – | no |
 | 4 | Folds and continuation | – | – | – | – | no |
 | 5 | Linear solvers | – | – | – | – | no |
@@ -97,6 +97,21 @@ session.
   constructor rejects NaN.
 - Struggled with: "two solutions" vs "merging solutions" as the cause of
   singularity at a fold.
+
+## Module 2 log
+
+- Lesson: `02-newton.md` (Newton from Taylor, quadratic convergence and its
+  constant C = |F''/2F'|, Bratu with exact solution and fold at
+  lambda_c ~ 3.51383, residual vs error-based damping and affine invariance,
+  QNERR, the A0 log read line by line, tour of `newton.rs`).
+- Tour "what I would change": hidden -F sign in `rhs_into`; History keeps
+  4(max+1) full vectors (~650 MB at N = 400); `assemble_residual` allocates
+  a Vec per call; stencil order hard-coded to 4 in `assemble_residual`.
+- Check questions: e after two steps from 1e-3; is the A0 QNERR tail
+  quadratic (it is not: frozen Jacobian); affine invariance under scaling
+  the psi row; borrowing `&'a mut S` vs owning vs `dyn`.
+- Answers: (pending)
+- Toy: (pending) trait + Bratu (Thomas) + generic Newton; experiments a-d.
 
 ## Notes for the tutor
 
