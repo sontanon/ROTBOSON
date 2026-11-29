@@ -6,7 +6,7 @@ Resume from here. The curriculum and format are in `README.md`.
 
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
-| 1 | Physics, finite differences, order | written | all answered | first draft reviewed | in lesson | no |
+| 1 | Physics, finite differences, order | written | all answered | final (73941e6) | in lesson + discussion | yes, pending owner's read of the final code |
 | 2 | Newton | – | – | – | – | no |
 | 3 | Mapped grids, compactification | – | – | – | – | no |
 | 4 | Folds and continuation | – | – | – | – | no |
@@ -79,6 +79,22 @@ session.
   ghosts + `windows(5)` into buffer 0.28; same but allocating 0.31.
   Lesson: the per-access modulo costs ~15x; allocation ~10% (allocator reuses
   the freed block in a loop). These feed the A1 core API.
+- Final toy (2026-11-28): the owner asked for a production-quality version of
+  the agreed design instead of polishing it themself. Owner's draft kept as
+  1941e74; a Sonnet agent wrote 73941e6 from a tutor brief: ghost padding with
+  an always-valid invariant (`update_interior` refills ghosts), `DiffOrder`
+  owns its weights, const-generic `apply_stencil<W>` over `windows(W)`,
+  `diff_into` + allocating `diff`, usize-only indices, `PeriodicGrid::new ->
+  Result<_, GridError>` (Display + Error by hand), pedantic lints with
+  commented allows, 9 tests (order, vs modulo reference, into == diff,
+  chaining, constants, ghosts, errors, wrong-grid panic). diff_into measured
+  0.27 / 0.37 ns per point (order 2 / 4) at n = 1e6.
+- Review points raised with the owner on the final code: constants give
+  ~1e-16/h not exact 0 (the antisymmetric form w_k (f[i+k] - f[i-k]) used by
+  `rbs-core/src/diff.rs` is exact and does half the multiplies); a runtime
+  enum feeding a const generic needs one `match` arm per W (static
+  dispatch); `PartialEq` on a grid with f64 fields is sound only because the
+  constructor rejects NaN.
 - Struggled with: "two solutions" vs "merging solutions" as the cause of
   singularity at a fold.
 
