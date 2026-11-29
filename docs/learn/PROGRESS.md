@@ -7,7 +7,7 @@ Resume from here. The curriculum and format are in `README.md`.
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
 | 1 | Physics, finite differences, order | written | all answered | final (73941e6) | in lesson + discussion | yes, pending owner's read of the final code |
-| 2 | Newton | written | asked | not started | in lesson | no |
+| 2 | Newton | written | Q1-Q3 answered, Q4 pending | not started | in lesson | no |
 | 3 | Mapped grids, compactification | – | – | – | – | no |
 | 4 | Folds and continuation | – | – | – | – | no |
 | 5 | Linear solvers | – | – | – | – | no |
@@ -110,7 +110,35 @@ session.
 - Check questions: e after two steps from 1e-3; is the A0 QNERR tail
   quadratic (it is not: frozen Jacobian); affine invariance under scaling
   the psi row; borrowing `&'a mut S` vs owning vs `dyn`.
-- Answers: (pending)
+- Side question before answering (2026-11-28): why 1 - t/4, and a geometric
+  picture of the simplified step and Theta. Explained: Armijo sufficient
+  decrease (linear model predicts (1 - t)||F||; c must be in (0, 1); 1e-4 in
+  Nocedal-Wright vs 1/4 in Deuflhard); delta_bar as "old-ruler distance to the
+  root"; the natural level function ||J_k^-1 F(u)|| ~ ||u - u*|| (spheres) vs
+  ||F|| (ellipsoids stretched by J); the bound Theta(t) <= 1 - t + h t^2 / 2
+  with h = omega ||delta||, giving t_opt = 1/h, Theta <= 1 - t/2 there, and
+  the test's 1 - t/4 as a factor-2 margin; mu' at `newton.rs:702` as the
+  estimate 1/h from delta_bar - (1 - t) delta. Interactive 1D arctan widget
+  (u_k = 1.5: full step rejected, Theta ~ 1.06, predicted t ~ 0.47). Caveat
+  noted: equation scaling cancels, unknown scaling does not. Offered to fold
+  this into lesson 3.2 (not done yet).
+- Answers (2026-11-29):
+  - Q1: correct (1e-6, then 1e-12; F' -> 0 at a fold). Tutor refined: near a
+    fold F' is small but nonzero, so C is large and the quadratic region
+    (C e < 1) shrinks in proportion to |F'|; exactly at a double root Newton
+    is linear with rate 1/2.
+  - Q2: correct in substance (not quadratic; the win is not refactoring;
+    only valid in the local region). Tutor refined with the numbers:
+    e_{k+1}/e_k^2 = 1.0 on the first tail step (it uses a freshly factored J,
+    so it is an ordinary Newton step), then 1e3 to 1e7: not quadratic. But
+    e_{k+1}/e_k = 0.10, 0.011, 0.061, 0.031, 0.002 trends to zero:
+    superlinear, as Broyden-type secant updates are, and better than the
+    linear rate of a plain frozen Jacobian (toy experiment b).
+  - Q3: correct ((b) and (c) change; (a) and (d) do not). Wording slip
+    corrected: the question scales an equation (row of F), not a field
+    (unknown). Scaling an unknown would change the components of delta and
+    the norm behind Theta: affine invariance covers equations only.
+  - Q4: (pending, owner answering with the coding part)
 - Toy: (pending) trait + Bratu (Thomas) + generic Newton; experiments a-d.
 
 ## Notes for the tutor
