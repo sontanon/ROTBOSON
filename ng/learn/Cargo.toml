@@ -10,8 +10,19 @@ description = "Toys written by the owner while following docs/learn/ (not part o
 
 [dependencies]
 
-# Default clippy lints only. `pedantic` (used in the ng workspace) is left out
-# here on purpose: the toys are for the numerics and the API design, not for
-# lint paperwork. See docs/learn/01-physics-and-finite-differences.md.
+# Production-like lints, mirroring ../Cargo.toml: `pedantic` is on, and each
+# allow below says why. See docs/learn/01-physics-and-finite-differences.md.
+[lints.rust]
+# Every public item carries a doc comment, as in the ng crates.
+missing_docs = "warn"
+# The toys are pure safe Rust.
+unsafe_code = "forbid"
+
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Grid indices and counts go usize -> f64 (x = h * i). They are exact below
+# 2^53, far beyond any grid we can hold in memory.
+cast_precision_loss = "allow"
+# `must_use_candidate` is noise on small getters such as `n()` and `h()`.
+must_use_candidate = "allow"
