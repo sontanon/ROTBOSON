@@ -1,7 +1,11 @@
 # Design: core v2 (idiomatic `rbs-core`, one stencil source, any order, mapped grids)
 
 Status: **proposed**. Owner decisions are pending, marked ☐ below.
-Theory: `docs/learn/03-high-order-stencils-and-mapped-grids.md`.
+Linear: NR-19 (this doc), milestone A0.9 · Core v2. Implementation: NR-20 to NR-23.
+
+Theory: lesson `docs/learn/03-high-order-stencils-and-mapped-grids.md` on the learning-track
+branch `claude/learn-tutoring-521b97`. That lesson has the exact stencil tables for orders 2–8, the
+closure growth numbers quoted here, and the chain rule for mapped grids.
 
 ## Why
 
@@ -69,26 +73,51 @@ There is one stencil table and one set of metric factors, and both F and J use t
 | D11 | Outer boundary condition | `enum OuterCondition { Robin, Decay, Asymptotic }` per field: Robin/Decay for finite uniform domains (C parity), Asymptotic (known value at infinity) for compactified axes. The core only provides the edge and closure; the elliptic crate owns the condition rows. | Decide at A5. | ☐ |
 | D12 | Errors | One `GridError` enum with hand-written `Display` + `Error` (as `ng/learn`). | Add `thiserror` (a new dependency for the workspace; standard and small). | ☐ |
 | D13 | Precision | f64 only in the core. The fp32 factor work stays in `rbs-linalg`. | Generic over `T: Float`, which is not needed. | ☐ |
-| D14 | Newton layer (phase 3) | `trait NonlinearSystem { type Factors: Factored; fn residual_into(..); fn linearize(..) -> Result<Self::Factors, _>; }`. The factorization is a value, so QNERR's frozen Jacobian is explicit. Return F, not −F. The history keeps only what QNERR needs. The driver is a small state machine instead of one 300-line function. Detailed design when phase 3 starts. | Keep `NewtonSystem` with hidden factor state. | ☐ (direction only) |
+| D14 | Newton layer (phase 3) | `trait NonlinearSystem { type Factors: Factored; fn residual_into(..); fn linearize(..) -> Result<Self::Factors, _>; }`. The factorization is a value, so QNERR's frozen Jacobian is explicit. Return F, not −F. The history keeps only what QNERR needs. The driver is a small state machine instead of one 300-line function. Detailed design when NR-22 starts. | Keep `NewtonSystem` with hidden factor state. | ☐ (direction only) |
 
 ## PR plan
 
-Each PR goes to a subagent with a brief written from this doc. The owner reviews on GitHub.
+Each PR goes to a subagent with a brief written from this doc. The owner reviews on GitHub. NR-20
+is split into three PRs, because each one is a pure addition that can be reviewed on its own.
 
-| PR | Content | Gate |
-|---|---|---|
-| 1 | `rbs-core::stencil`: Fornberg, `Order`, `Stencils` (interior + closures), exact-table tests for orders 2–8 and the C order-4 closures | unit tests; clippy; no caller changes |
-| 2 | `rbs-core::grid` v2: `Axis`, `Map`, `Edge`, `Grid2d::new -> Result`, metric factors; `Field` enum and `FieldSet` indexing; ghost fill by parity | unit tests (metric factors against analytic R′, R″; parity fill) |
-| 3 | `Derivatives` + `Jets`: 2D jets on uniform and mapped grids; convergence tests p ≈ 2, 4, 6, 8 on uniform, compactified and sinh maps; bit-for-bit or 1e-14 agreement with today's `diff*` at order 4 on uniform grids. Closure policy (D5) settled with data. | convergence table in the PR body |
-| 4 | Kernels in the physical jet (generator change), and the assembly moved to `Derivatives` for both F and J | **all C parity tests green**; J-vs-FD test green |
-| 5 | Delete `diff.rs`, `stencils.rs`, `uf`, the old `Grid2d` | workspace builds, all tests green |
-| 6+ | Newton redesign (D14), its own short design note first | `newton_machinery_parity`, fault-injection tests green |
+| PR | Issue | Content | New tests in the PR |
+|---|---|---|---|
+| 1 | NR-20 | `rbs-core::stencil`: Fornberg, `Order`, `Stencils` (interior and closures) | exact rational tables for orders 2–8; the C order-4 closures (3, 10, −18, 6, −1)/12 and (25, −48, 36, −16, 3)/12 reproduced |
+| 2 | NR-20 | grid v2: `Axis`, `Map`, `Edge`, `Grid2d::new -> Result`, metric factors; `Field` enum and `FieldSet` indexing; ghost fill by parity | metric factors against analytic R′, R″; parity fill; constructor errors |
+| 3 | NR-20 | `Derivatives` + `Jets` on uniform and mapped grids. Closure policy (D5) settled with data. | convergence p ≈ 2, 4, 6, 8 on uniform, compactified and sinh maps (table in the PR body); agreement with v1 `diff1r/1z/2r/2z` at order 4 on a uniform grid to 1e-14 relative |
+| 4 | NR-21 | kernels in the physical jet (generator change); assembly moved to `Derivatives` for F and J | none new: the parity guards below are the test |
+| 5 | NR-22 | Newton redesign (D14), short design note first | unit tests of the new driver pieces |
+| 6 | NR-23 | delete v1 (`diff.rs`, `stencils.rs`, `uf`, old `Grid2d`); linalg only if a seam forces it; BorderedBlockJacobi as the fixed-φ default; architecture doc | none new |
 
-After PR 5, A1 continues on core v2. Order 6/8 and compactification then need no core work, only
+After PR 6, A1 continues on core v2. Order 6/8 and compactification then need no core work, only
 A5 experiments and the outer-condition rows (D11).
+
+## Parity guards per step
+
+"Green" means: unchanged test code, unchanged tolerances, and passing with
+`cargo test --workspace --release -- --include-ignored` (from `ng/`).
+
+| Guard | What it checks | Tolerance today | PR 1–3 | PR 4 (NR-21) | PR 5 (NR-22) | PR 6 (NR-23) |
+|---|---|---|---|---|---|---|
+| `rbs-elliptic/tests/fixedphi_jacobian_parity.rs` | Jacobian values against the C oracle | as in the test | green (untouched code) | **must stay green**: the main check of the F/J chain | green | green |
+| `rbs-elliptic/tests/l1_smoke_n64_parity.rs` | the CI smoke solve against the C | as in the test | green | **must stay green** | **must stay green** | green |
+| `rbs-elliptic/tests/fixedphi_n64_parity.rs` (2 tests) | fixed-φ N=64 solution and ω against the C fixture | fields 1e-10 relative, ω 1e-10 relative, residual rms < 1e-14 | green | **must stay green** | **must stay green** | green |
+| J-vs-FD test in `rbs-elliptic/src/assembly.rs` (`jacobian_is_the_residual_derivative_on_symmetric_states` and its siblings) | J is the derivative of F | as in the test | green | **must stay green**. The documented O(h⁴) regularization gap may shrink, but must not grow | green | green |
+| `rbs-elliptic/src/kernel_parity.rs` | generated kernels against the C kernels | as in the test | green | **must stay green** after regeneration, or be replaced by a physical-jet check of equal strength (to be agreed in the PR) | green | green |
+| `rbs-elliptic/tests/newton_machinery_parity.rs` (5 tests) | the NLEQ-ERR / QNERR path against the oracle (event sequence, λ, Θ) | as in the test | green | green | **must stay green**: the main Newton guard | green |
+| `rbs-elliptic/tests/newton_fault_injection.rs` (2 tests) | failure statuses and the `Err` vs status split | as in the test | green | green | **must stay green** | green |
+| `newton.rs` unit tests, including `row_scaling_is_affine_invariant` | Newton machinery on `DenseSystem` | as in the test | green | green | ported to the new trait, assertions unchanged | green |
+| A0 demo: `cargo run --release -p rbs-elliptic --example l1_star` | end-to-end l=1, N=64 | numbers from `docs/results/A0-demo.md` | – | **same event sequence** (RejectB, EnterQnerr, ExitQnerr, RejectA, Accept, Accept, EnterQnerr, 5× QnerrAccept, ConvergedC), **11 Newton iterations**, ω = 0.883256645852585 with relative difference to the C ω (0.883256645851883) ≤ 1e-12 | same as PR 4 | same as PR 4 |
+| A0.5 newton experiment: `ng/spikes/nearfold` (`nearfold-spike newton --preconditioner bordered`, command in `docs/results/A0.5-near-fold.md`) | Newton near the fold with the bordered preconditioner | the `## newton` table of `docs/results/A0.5-near-fold.md` | – | N=128, step 164: converged, **5 Newton iterations**, ω relative difference to ω_c ≤ 1e-10, interior max relative field difference ≤ 1e-10 | same, plus N=256, step 166 (4 iterations): one heavy run, started alone | the spike is outside the workspace and uses v1 types: port it to v2 or archive it in this PR, and say which |
+
+Reading the table:
+
+- **PRs 1–3 add code and change no caller**, so every existing guard passes trivially. Their own new tests are what matter.
+- **PR 4 is the risky step**, because it changes the kernels and the assembly. All the F/J guards and the A0 numbers apply to it.
+- **PR 5 changes only Newton**, so the Newton guards and the two end-to-end runs apply to it.
 
 ## Open questions for the owner
 
 1. Approve or amend D1–D13. The ones that matter most are D2 (enum maps), D3 (runtime `Order`), D8 (regenerate kernels) and D12 (thiserror or not).
 2. Should the regularization auxiliaries keep order + 2 (so order 10 at order 8), or use the same order? It is easy either way with Fornberg; it changes accuracy only near the axis.
-3. Branch strategy: one long-lived `core-v2` branch with stacked PRs, or each PR straight to `master` (possible because old and new code live side by side until PR 5)? I recommend straight to `master`.
+3. Branch strategy: one long-lived `core-v2` branch with stacked PRs, or each PR straight to `master` (possible because old and new code live side by side until PR 6)? I recommend straight to `master`.
