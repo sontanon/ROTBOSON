@@ -236,9 +236,22 @@ impl FieldSet {
         // The buffer holds exactly `Field::COUNT` chunks of `dim` values,
         // and `dim > 0` on every valid grid, so `next()` always returns a
         // chunk. `unwrap_or_default` (an empty slice) is never taken; it
-        // only avoids an `unwrap` in library code.
+        // only avoids an `unwrap` in library code. The debug assertions
+        // state that invariant, so a broken one fails loudly in tests and
+        // parity runs (release keeps debug assertions on) instead of
+        // handing out an empty slice.
+        debug_assert!(self.dim > 0, "a FieldSet always has dim > 0");
+        debug_assert_eq!(
+            self.values.len(),
+            Field::COUNT * self.dim,
+            "a FieldSet holds Field::COUNT fields of dim values"
+        );
         let mut chunks = self.values.chunks_exact_mut(self.dim);
-        std::array::from_fn(|_| chunks.next().unwrap_or_default())
+        std::array::from_fn(|_| {
+            let chunk = chunks.next();
+            debug_assert!(chunk.is_some(), "one chunk per field");
+            chunk.unwrap_or_default()
+        })
     }
 
     /// Fill the ghost cells of every field by its parity
