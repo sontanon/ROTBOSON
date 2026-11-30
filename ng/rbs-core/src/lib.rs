@@ -5,8 +5,12 @@
 //! ADR 0001): the grid sizing, the index map, the coordinate map, the
 //! field-major storage, and the step-scaled Fornberg stencils emitted by
 //! the kernel generators.
+//!
+//! [`stencil`] is the first core v2 module: Fornberg weights of any even
+//! accuracy, with outer closures, built at runtime (design doc D3, D4).
 
 pub mod diff;
 pub mod fields;
 pub mod grid;
+pub mod stencil;
 pub mod stencils;
