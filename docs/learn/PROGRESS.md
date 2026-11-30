@@ -159,7 +159,20 @@ session.
   three-ingredient architecture for F and J; gap table for today's code,
   including the step-scaled jet as the deepest C habit).
 - Check questions: 4 short ones, asked.
-- Design doc: `docs/design/core-v2.md`, decisions pending.
+- Design doc: `docs/design/core-v2.md`, accepted 2026-11-29 (PR #45). Owner
+  calls: enum maps, runtime `Order` enum, regenerate kernels in the physical
+  jet, add `thiserror`, PRs straight to master. Keep the regularization at
+  order + 2: a toy measurement shows the 1/r chain has an error constant 10-70x
+  that of u_rr at the same order. A follow-up makes the J lambda rows exact.
+- Owner's reading comments on lesson 03 (2026-11-29), answered in chat:
+  Fornberg at runtime vs tables; mixed derivatives (tensor product = the 2D
+  answer; aside added to the lesson); the fixed-N payoff (lesson corrected: LU
+  cost scales with the stencil width cubed, and the win grows with the target
+  accuracy); ghost fill vs folding (J still folds columns generically); closure
+  order vs outer-boundary error (owner's intuition: the Robin truncation
+  dominates; measure with a domain sweep at fixed h); compactification as
+  exact BCs (owner: one of the biggest wins); (r, theta) and whether a periodic
+  axis is needed.
 
 ## Notes for the tutor
 

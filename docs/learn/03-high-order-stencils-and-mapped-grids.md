@@ -71,6 +71,14 @@ Three things to notice:
 - **The half-width is p/2 for both derivatives.** So order p needs p/2 ghost layers, and the
   first-derivative and second-derivative stencils share their points. In 2D with no mixed derivative, the stencil is a "cross" of 2p + 1 points: 9 at order 4, 13 at order 6, 17 at
   order 8. That is also the number of nonzeros per field block in a Jacobian row.
+
+  *Aside: mixed derivatives.* ∂²u/∂x∂y needs off-axis points, so the cross is not enough. On a
+  tensor grid, the 2D Taylor system for ∂x∂y on the (p+1)×(p+1) box has exactly the outer product
+  w_x ⊗ w_y as its solution. So "apply d/dx to the d/dy stencil" is not a shortcut: it *is* the
+  multivariate answer, and it is order p. The same holds at boundaries (closure ⊗ closure). On
+  scattered points the problem does not factor, and multivariate interpolation can be singular.
+  That is the world of RBF-FD and least squares, which we don't need. Our (ρ, z) system has no
+  mixed term, and separable maps add none, so the C's `diff2rz` only fed interpolation.
 - **The error constants shrink quickly** (1/12 → 1/90 → 1/560 → 1/3150), but they multiply higher
   derivatives. Higher order wins only where the solution is smooth on the scale of h, which means
   roughly where h · |u⁽ᵖ⁺¹⁾/u⁽ᵖ⁾| < 1. Boson star fields are smooth (analytic away from the
@@ -89,7 +97,7 @@ Three things to notice:
 
 **The real cost is in the linear solver, not the derivatives.** Fill-in in the per-block LU (module 5) grows with the bandwidth.
 
-**The payoff is the error at fixed N.** The A4 fold points need a Richardson study (module 7). If order 6 or 8 reaches the same error at half the N, the number of unknowns drops by 4×, and the LU cost drops by much more than that. That is the whole case for v1.1.
+**The payoff is the error at fixed N.** The A4 fold points need a Richardson study (module 7). If order 6 or 8 reaches the same error at half the N, the number of unknowns drops by 4×. The LU does *not* win by the same factor at once, though. Nested-dissection LU in 2D costs roughly (separator size)³ ∝ (w·N)³, where w is the stencil half-width, so order 8 (w = 4) at N/2 costs about the same as order 4 (w = 2) at N. The win comes from how fast the needed N shrinks as the target error drops. Take a model profile e^{−r/1.3}, the ψ tail near the fold, and the centred u″ constants above. Reaching an error of 1e-8 needs h ≈ 0.04 at order 4 and h ≈ 0.36 at order 8, which is 400 vs 45 points across r ≤ 16. That is ~80× fewer unknowns and, after the w³ penalty, roughly 90× less LU work. At 1e-6 the gap is 126 vs 25 points. The tighter the Richardson target, the bigger the case for v1.1, but only if nothing else (the outer boundary) dominates the error first.
 
 ---
 
