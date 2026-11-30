@@ -7,14 +7,21 @@ Resume from here. The curriculum and format are in `README.md`.
 | # | Module | Lesson | Check questions | Toy | Tour | Done |
 |---|---|---|---|---|---|---|
 | 1 | Physics, finite differences, order | written | all answered | final (73941e6) | in lesson + discussion | yes, pending owner's read of the final code |
-| 2 | Newton | written | Q1-Q3 answered, Q4 pending | not started | in lesson | no |
-| 3 | Mapped grids, compactification | – | – | – | – | no |
+| 2 | Newton | written | Q1-Q3 answered, Q4 pending | paused (resumes on core v2) | in lesson | no |
+| 3 | High-order stencils, mapped grids (core v2 theory) | written | asked | none (design doc instead) | in lesson | no |
 | 4 | Folds and continuation | – | – | – | – | no |
 | 5 | Linear solvers | – | – | – | – | no |
 | 6 | Bordering | – | – | – | – | no |
 | 7 | Richardson extrapolation | – | – | – | – | no |
 
-**After module 3:** tell the owner the A1 spec can resume in the main project
+**Direction change (2026-11-29):** the owner decided the core is rewritten as
+idiomatic Rust *before* A1 continues (goal: idiomatic Rust, not a C port).
+Bottom-up: stencils -> grid/maps -> derivatives/jets -> kernels + assembly ->
+delete old -> Newton. Design: `docs/design/core-v2.md` (decisions D1-D14 await
+the owner). Owner wants control of the design, not hands-on implementation:
+subagents implement PRs, owner reviews on GitHub. Main session told (it owns
+the plan and Linear re-sequencing). The Bratu toy is paused and will be the
+first client of core v2. **After PR 5 of core v2:** A1 resumes in the main
 session.
 
 ## Setup done
@@ -140,6 +147,19 @@ session.
     the norm behind Theta: affine invariance covers equations only.
   - Q4: (pending, owner answering with the coding part)
 - Toy: (pending) trait + Bratu (Thomas) + generic Newton; experiments a-d.
+
+## Module 3 log
+
+- Lesson: `03-high-order-stencils-and-mapped-grids.md` (Vandermonde/Fornberg
+  weights with exact tables for orders 2-8 and their error constants; cost
+  table; symmetry edges by ghost fill vs the C's folded weights; one-sided
+  closure growth, e.g. order-8 u'' one-sided sum|w| 667 vs 6.5 centred;
+  domain-truncation error of the Robin rows; mapped grids, chain rule, maps
+  uniform / compactified / sinh; square at infinity vs r-theta; the
+  three-ingredient architecture for F and J; gap table for today's code,
+  including the step-scaled jet as the deepest C habit).
+- Check questions: 4 short ones, asked.
+- Design doc: `docs/design/core-v2.md`, decisions pending.
 
 ## Notes for the tutor
 
