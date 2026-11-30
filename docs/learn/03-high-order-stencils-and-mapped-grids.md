@@ -189,8 +189,9 @@ The local physical spacing is Δr ≈ R′(x)·h. A map moves resolution to wher
 u(R(x)), so what matters is how smooth u is *as a function of x*. Two cases matter here:
 
 - **Power-law fall-off** (metric fields ~ 1/r): with the compactified map below,
-  1/r = (1 − x)/(Lx). Near infinity this is *linear* in x, which every stencil differentiates exactly. Infinity is
-  the easiest place on the grid.
+  1/r = (1 − x²)/(Lx). Near infinity this is a smooth function with a simple zero at x = 1. It is
+  a low-degree rational function, which the stencils differentiate to high accuracy. Infinity is
+  one of the easiest places on the grid.
 - **Exponential decay** (ψ ~ e^{−kr}, k = √(m² − ω²)): this is smooth in x as well, and every
   x-derivative goes to 0 at x = 1. But cells grow like (1 − x)⁻², so at large r one cell spans many
   e-folds, and ψ is not resolved there. That does no harm, because ψ is ~0 there anyway. What matters is the resolution where
@@ -201,12 +202,28 @@ u(R(x)), so what matters is how smooth u is *as a function of x*. Two cases matt
 | map | R(x) | R′(x) | what it is for |
 |---|---|---|---|
 | uniform | h_phys · x | h_phys | C parity, today's runs |
-| compactified | L x / (1 − x), x ∈ [0, 1) | L / (1 − x)² | infinity at x = 1; exact asymptotic boundary condition |
+| compactified | L x / (1 − x²), x ∈ [0, 1) | L (1 + x²) / (1 − x²)² | infinity at x = 1; exact asymptotic boundary condition |
 | sinh-stretched | A sinh(x / σ) | (A/σ) cosh(x / σ) | fine near the star, geometric growth outside, finite domain |
 
 On the cell-centred x grid with N cells, the compactified map's last interior point is at x = 1 − h/2,
-which is r ≈ 2LN. The point x = 1 itself is never a cell centre, so no equation is evaluated at
+which is r = L·2N(2N − 1)/(4N − 1) ≈ LN. The point x = 1 itself is never a cell centre, so no equation is evaluated at
 r = ∞. The asymptotic values enter through the outer boundary rows.
+
+**A map must be odd *and smooth* across a symmetry edge.** The first version of this lesson used
+R = Lx/(1 − x). NR-20 PR 3 (#48) measured why that is wrong. At the axis the ghosts are filled by
+parity, so the stencils see u(R(x)) continued to x < 0 as an even function. That continuation is
+smooth only if R itself continues to a smooth *odd* function of x. Mirrored by |x|, Lx/(1 − x)
+becomes R = L(x + x|x| + …). It is odd, but R″ jumps from −2L to +2L at x = 0. An even field
+u = u₀ + ½u₂ρ² + … then becomes
+
+    u(R(x)) = u₀ + ½u₂L²(x² + 2|x|³ + …),
+
+and |x|³ has a jump in its third derivative. Every stencil, at every order, then gives only O(h²)
+for u_ρ and O(h) for u_ρρ near the axis. That is exactly the cap PR 3 measured. The order-8 grid
+was second order. The fix is R = Lx/(1 − x²): its Taylor series has only odd powers
+(Lx + Lx³ + …), so u(R(x)) is analytic in x, and every compactified case converges at full order.
+The general rule: **at a symmetry edge, the map's expansion may contain only odd powers.** Uniform
+and A sinh(x/σ) pass. The same rule holds for Z(y) at the equator.
 
 ### 3.3 Two dimensions: one map per axis
 
@@ -277,7 +294,7 @@ Switching to order 8 with a compactified ρ is a change to the arguments, not to
 2. At order 8, roughly how many times larger is the roundoff floor of a fully one-sided second
    derivative than that of the centred one at the same h (use Σ|w|)? What does that suggest
    for where the outer boundary should be?
-3. With r = Lx/(1 − x), write u_r and u_rr in terms of u_x and u_xx. What happens to the
+3. With r = Lx/(1 − x²), write u_r and u_rr in terms of u_x and u_xx. What happens to the
    coefficients as x → 1, and why is that good for 1/r fall-off?
 4. The C folds parity into the axis weights; core v2 fills ghosts. Name one thing each approach
    makes easier.

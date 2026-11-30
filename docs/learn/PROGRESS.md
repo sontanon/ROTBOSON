@@ -173,6 +173,12 @@ session.
   dominates; measure with a domain sweep at fixed h); compactification as
   exact BCs (owner: one of the biggest wins); (r, theta) and whether a periodic
   axis is needed.
+- 2026-11-29: lesson 03 section 3.2 corrected. The compactified map is now
+  R = Lx/(1 - x^2), and there is a new teaching point: a map must be odd and
+  smooth across a symmetry edge. The mirrored Lx/(1 - x) has a jump in R'' at
+  the axis, gives |x|^3 terms in even fields, and capped the order at 2/1 (found
+  in NR-20 PR #48). Possible check question: why does Lx/(1 - x^2) pass while
+  Lx/(1 - x) fails?
 
 ## Notes for the tutor
 
