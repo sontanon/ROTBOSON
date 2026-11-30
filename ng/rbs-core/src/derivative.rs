@@ -1346,35 +1346,64 @@ mod tests {
         })
     }
 
-    /// The observed orders `log2(e_N / e_2N)` must reach `p − 0.3` on
-    /// N = 64 → 128 and, where `e_256` is above the roundoff floor, on
-    /// 128 → 256. Prints the whole table before asserting.
+    /// The observed orders `log2(e_N / e_2N)` must reach `p − 0.3` on each
+    /// of the pairs N = 64 → 128 and 128 → 256 whose finer error is above
+    /// the roundoff floor at its own N. If neither is, the coarser pair
+    /// 32 → 64 is asserted instead. If that one is at roundoff too, the
+    /// case is converged to roundoff and passes. Pairs at roundoff are
+    /// printed with a flag but not asserted. Prints the table (the three
+    /// finest errors and all three rates) before asserting.
     fn assert_converges(name: &str, map: impl Fn(usize) -> Map, jet: fn(f64, f64) -> [f64; 5]) {
+        const SIZES: [usize; 4] = [32, 64, 128, 256];
         let mut failures = Vec::new();
         for order in ORDERS {
             let p = f64::from(order.get());
-            let errors: Vec<[f64; 4]> = [64, 128, 256]
+            let errors: Vec<[f64; 4]> = SIZES
                 .into_iter()
                 .map(|n| derivative_errors(&map, jet, order, n))
                 .collect();
             for (c, component) in DERIVATIVES.into_iter().enumerate() {
                 let e: Vec<f64> = errors.iter().map(|row| row[c]).collect();
-                let rates = [(e[0] / e[1]).log2(), (e[1] / e[2]).log2()];
                 let (direction, derivative) = split(component);
-                let finest = grid_with(256, 256, map(256), map(256), order);
-                let fine = above_roundoff(e[2], direction.axis(&finest).step(), derivative);
+                // above[k]: e[k] is above the roundoff floor at SIZES[k].
+                let above: Vec<bool> = SIZES
+                    .into_iter()
+                    .zip(&e)
+                    .map(|(n, &error)| {
+                        let grid = grid_with(n, n, map(n), map(n), order);
+                        above_roundoff(error, direction.axis(&grid).step(), derivative)
+                    })
+                    .collect();
+                let rates: Vec<f64> = e.windows(2).map(|w| (w[0] / w[1]).log2()).collect();
+                let flag = |k: usize| if above[k + 1] { "" } else { " (roundoff)" };
                 println!(
-                    "| {name} | {p} | {component:?} | {:.2e} | {:.2e} | {:.2e} | {:.2} | {:.2}{} |",
-                    e[0],
+                    "| {name} | {p} | {component:?} | {:.2e} | {:.2e} | {:.2e} | {:.2}{} | {:.2}{} | {:.2}{} |",
                     e[1],
                     e[2],
+                    e[3],
                     rates[0],
+                    flag(0),
                     rates[1],
-                    if fine { "" } else { " (roundoff)" }
+                    flag(1),
+                    rates[2],
+                    flag(2),
                 );
-                if rates[0] < p - 0.3 || (fine && rates[1] < p - 0.3) {
+                // Assert the 64 → 128 and 128 → 256 rates whose finer error is
+                // above roundoff. If neither qualifies, fall back to the
+                // coarser 32 → 64 pair (the brief's "use the coarser pair").
+                // If that is also at roundoff, the error is already at the
+                // roundoff floor at N = 64, which passes: there is no
+                // measurable truncation error left to have an order.
+                let mut asserted: Vec<f64> = (1..rates.len())
+                    .filter(|&k| above[k + 1])
+                    .map(|k| rates[k])
+                    .collect();
+                if asserted.is_empty() && above[1] {
+                    asserted.push(rates[0]);
+                }
+                if asserted.iter().any(|&rate| rate < p - 0.3) {
                     failures.push(format!(
-                        "{name}, order {p}, {component:?}: rates {rates:.2?}"
+                        "{name}, order {p}, {component:?}: rates {rates:.2?}, above roundoff {above:?}"
                     ));
                 }
             }
@@ -1382,12 +1411,12 @@ mod tests {
         assert!(failures.is_empty(), "below order − 0.3: {failures:#?}");
     }
 
-    /// Whether an N = 256 max error is above the roundoff floor. A stencil
+    /// Whether a max error is above the roundoff floor. A stencil
     /// sum loses about `ε · Σ|w| · max|u|` to roundoff before the `h⁻ᵈ`
     /// scaling. With `Σ|w|` up to about 10 in the interior and a margin of
-    /// 10, the floor is `100 · ε / h^d`, with `h` the computational step at
-    /// N = 256 (both test functions have `max|u| = 1`). Below it only the
-    /// 64 → 128 rate is asserted.
+    /// 10, the floor is `100 · ε / h^d`, with `h` the computational step of
+    /// that grid (both test functions have `max|u| = 1`). A rate whose finer
+    /// error is below it is not asserted.
     fn above_roundoff(error: f64, step: f64, derivative: Derivative) -> bool {
         error > 100.0 * f64::EPSILON / step.powi(derivative.count() as i32)
     }
