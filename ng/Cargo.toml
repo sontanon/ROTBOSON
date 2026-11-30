@@ -26,6 +26,8 @@ faer = { version = "0.24", features = ["sparse"] }
 # (build.rs: "Invalid H5_VERSION: 1.14.5"), so we use the maintained fork
 # under the same import name.
 hdf5 = { package = "hdf5-metno", version = "0.15" }
+# Derives `std::error::Error` + `Display` for the per-crate error enums (design D12).
+thiserror = "2"
 
 [workspace.lints.rust]
 # The ng code is pure safe Rust; any future `unsafe` (e.g. the HDF5 FFI
