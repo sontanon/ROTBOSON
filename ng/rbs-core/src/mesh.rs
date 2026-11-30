@@ -41,9 +41,16 @@
 //! A ghost cell is the mirror image of a real cell: ghost `g − 1 − k` sits
 //! at `x = −x_{g+k}`. For its physical coordinate to be the mirror image as
 //! well, the map must be odd, `R(−x) = −R(x)`. The uniform and sinh maps
-//! are odd already. The compactified map is only defined for `x ≥ 0`, so it
-//! is evaluated at `|x|` and given the sign of `x`. Then `R′` is even and
-//! `R″` is odd, as for any odd function.
+//! are odd already, and so is the compactified map `L x / (1 − x²)`. Then
+//! `R′` is even and `R″` is odd, as for any odd function.
+//!
+//! Odd is not enough: the map must also be *smooth* across `x = 0`. An even
+//! field is then a smooth even function of `x`, and the centred stencil
+//! through the ghost cells keeps its full order. The first compactified map
+//! tried, `L x / (1 − x)` mirrored by `|x|`, is odd but has a jump in `R″`
+//! at `x = 0` (from `−2L` to `+2L`). Even fields then pick up an `|x|³`
+//! term, and every order drops to 2 for `u_ρ` and 1 for `u_ρρ` near the axis
+//! (measured in NR-20 PR 3).
 //!
 //! # Ghost filling replaces folded rows
 //!
@@ -154,12 +161,13 @@ pub enum Edge {
 /// | variant | step `h` | `R(x)` | `R′(x)` | `R″(x)` |
 /// |---|---|---|---|---|
 /// | `Uniform { step }` | `step` | `x` | 1 | 0 |
-/// | `Compactified { scale: L }` | `1 / n_cells` | `L x / (1 − x)` | `L / (1 − x)²` | `2L / (1 − x)³` |
+/// | `Compactified { scale: L }` | `1 / n_cells` | `L x / (1 − x²)` | `L (1 + x²) / (1 − x²)²` | `2L x (3 + x²) / (1 − x²)³` |
 /// | `Sinh { scale: A, width: σ }` | `1 / n_cells` | `A sinh(x/σ)` | `(A/σ) cosh(x/σ)` | `(A/σ²) sinh(x/σ)` |
 ///
 /// For the compactified and sinh maps `x` runs over `(0, 1)`. The
 /// compactified map sends `x = 1` to infinity, but that point is never a
-/// cell centre: the last one is `x = 1 − h/2`, at `R = L(2·n_cells − 1)`.
+/// cell centre: the last one is `x = 1 − h/2`, at
+/// `R = L · 2N(2N − 1) / (4N − 1) ≈ L N` with `N = n_cells`.
 /// Ghost cells use the odd extension `R(−x) = −R(x)` (see the module
 /// documentation).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,10 +178,13 @@ pub enum Map {
         /// The grid step, `dr` or `dz` in the C.
         step: f64,
     },
-    /// `R = L x / (1 − x)`: the whole half-line on `x ∈ [0, 1)`, with
-    /// spatial infinity at `x = 1`.
+    /// `R = L x / (1 − x²)`: the whole half-line on `x ∈ [0, 1)`, with
+    /// spatial infinity at `x = 1`. It is odd and analytic on `(−1, 1)`, so
+    /// it is smooth across the symmetry edge, and `R ≈ L x` near the axis.
+    /// `1/R = (1 − x²)/(L x)` is smooth at infinity, so power-law fall-off
+    /// is resolved there.
     Compactified {
-        /// `L`, the radius of the cell at `x = 1/2`.
+        /// `L`: the map's slope at the axis, `R′(0) = L`.
         scale: f64,
     },
     /// `R = A sinh(x/σ)`: nearly uniform with spacing `A h / σ` near the
@@ -225,14 +236,13 @@ impl Map {
                 second: 0.0,
             },
             Map::Compactified { scale } => {
-                // Evaluate on |x| and give R and R″ the sign of x: the odd
-                // extension. R′ is even, so it needs no sign.
-                let a = x.abs();
-                let gap = 1.0 - a;
+                // Odd and analytic on (−1, 1): no sign handling needed.
+                let x2 = x * x;
+                let gap = 1.0 - x2;
                 MapValues {
-                    value: (scale * a / gap).copysign(x),
-                    first: scale / (gap * gap),
-                    second: (2.0 * scale / (gap * gap * gap)).copysign(x),
+                    value: scale * x / gap,
+                    first: scale * (1.0 + x2) / (gap * gap),
+                    second: 2.0 * scale * x * (3.0 + x2) / (gap * gap * gap),
                 }
             }
             Map::Sinh { scale, width } => {
@@ -283,7 +293,7 @@ impl Map {
 /// - [`cell_width`](Axis::cell_width): `R′·h`, the local physical spacing.
 ///
 /// `R′` itself is never stored. At the outer edge of a compactified axis
-/// it is about `4 L n_cells²`, and the chain rule only ever divides by it.
+/// it is about `2 L n_cells²`, and the chain rule only ever divides by it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Axis {
     n_cells: usize,
@@ -708,15 +718,11 @@ mod tests {
     fn analytic(map: Map, x: f64) -> (f64, f64, f64) {
         match map {
             Map::Uniform { .. } => (x, 1.0, 0.0),
-            Map::Compactified { scale } => {
-                let sign = x.signum();
-                let a = x.abs();
-                (
-                    sign * scale * a / (1.0 - a),
-                    scale / (1.0 - a).powi(2),
-                    sign * 2.0 * scale / (1.0 - a).powi(3),
-                )
-            }
+            Map::Compactified { scale } => (
+                scale * x / (1.0 - x.powi(2)),
+                scale * (1.0 + x.powi(2)) / (1.0 - x.powi(2)).powi(2),
+                2.0 * scale * x * (3.0 + x.powi(2)) / (1.0 - x.powi(2)).powi(3),
+            ),
             Map::Sinh { scale, width } => (
                 scale * (x / width).sinh(),
                 scale / width * (x / width).cosh(),
@@ -810,7 +816,9 @@ mod tests {
         let scale = 2.0;
         let axis = mapped(n, Map::Compactified { scale });
         let last = axis.n_total() - 1;
-        let expected = scale * (2.0 * n as f64 - 1.0);
+        // x = 1 − h/2 with h = 1/N gives R = L · 2N(2N − 1) / (4N − 1).
+        let n_f = n as f64;
+        let expected = scale * 2.0 * n_f * (2.0 * n_f - 1.0) / (4.0 * n_f - 1.0);
         assert_relative(axis.coordinate()[last], expected, 1e-12, "outer cell");
         for factor in [
             axis.coordinate(),
