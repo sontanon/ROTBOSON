@@ -25,22 +25,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use rbs_core::fields::NUM_FIELDS;
-use rbs_core::grid::Grid2d;
+use rbs_core::field::Field;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
 use rbs_elliptic::assembly::ProblemParams;
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
-use rbs_elliptic::newton::{solve, NewtonConfig, NewtonLog, NewtonStatus};
+use rbs_elliptic::newton::{solve, NewtonConfig, NewtonError, NewtonLog, NewtonStatus};
 use rbs_elliptic::omega::{inverse_omega_calc, omega_calc};
 use rbs_io::vtr::VtrWriter;
 use rbs_io::{FieldBlock, FieldWriter, GridTopology};
 use rbs_linalg::faer_lu::FaerSparseLu;
-use rbs_linalg::{BlockFieldKrylov, BlockKrylovConfig, SolveError};
+use rbs_linalg::{BlockFieldKrylov, BlockKrylovConfig};
 
-/// Field names, in the solver's field order (`rbs_core::fields`).
-const FIELD_NAMES: [&str; NUM_FIELDS] = ["log_alpha", "beta", "log_h", "log_a", "psi", "lambda"];
+/// Field names, in the solver's field order (`rbs_core::field::Field::ALL`).
+const FIELD_NAMES: [&str; Field::COUNT] = ["log_alpha", "beta", "log_h", "log_a", "psi", "lambda"];
 
 /// Interior points per direction and the grid step (domain edge at 16).
 const N_INTERIOR: usize = 64;
+/// Ghost layers at order 4: the grid has `N_INTERIOR + GHOST` real cells
+/// per axis (the interior plus the outer boundary cells).
 const GHOST: usize = 2;
 const STEP: f64 = 0.25;
 
@@ -72,8 +75,9 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
-    let n_total = N_INTERIOR + 2 * GHOST;
-    let grid = Grid2d::new(n_total, n_total, GHOST, STEP, STEP);
+    let n_cells = N_INTERIOR + GHOST;
+    let grid = Grid2d::uniform(n_cells, n_cells, STEP, STEP, Order::Four)
+        .map_err(|e| format!("invalid grid: {e}"))?;
     let params = ProblemParams {
         l: 1,
         m: MASS,
@@ -107,7 +111,7 @@ fn run() -> Result<(), String> {
             solve(&mut solver, &grid, &mut state, &params, &config)
         }
     }
-    .map_err(|e: SolveError| format!("linear solver failed: {e}"))?;
+    .map_err(|e: NewtonError| format!("solve failed: {e}"))?;
     let seconds = started.elapsed().as_secs_f64();
 
     print_log(&log);
@@ -149,10 +153,10 @@ fn print_log(log: &[NewtonLog]) {
 fn field_blocks(state: &SolveState) -> Vec<FieldBlock> {
     FIELD_NAMES
         .iter()
-        .enumerate()
-        .map(|(k, name)| FieldBlock {
+        .zip(Field::ALL)
+        .map(|(name, field)| FieldBlock {
             name: (*name).to_string(),
-            values: state.fields.field(k).to_vec(),
+            values: state.fields[field].to_vec(),
         })
         .collect()
 }
@@ -161,8 +165,8 @@ fn write_vtr(path: &Path, grid: &Grid2d, state: &SolveState) -> Result<(), Strin
     let topology = GridTopology::centered(
         grid.nr_total(),
         grid.nz_total(),
-        grid.dr(),
-        grid.dz(),
+        grid.rho().step(),
+        grid.z().step(),
         grid.ghost(),
     );
     VtrWriter::new(path)
@@ -183,22 +187,25 @@ fn write_text(path: &Path, grid: &Grid2d, state: &SolveState, omega: f64) -> Res
         format!("nr_total {}", grid.nr_total()),
         format!("nz_total {}", grid.nz_total()),
         format!("ghost {}", grid.ghost()),
-        format!("dr {:?}", grid.dr()),
-        format!("dz {:?}", grid.dz()),
+        format!("dr {:?}", grid.rho().step()),
+        format!("dz {:?}", grid.z().step()),
         "l 1".to_string(),
         format!("m {MASS:?}"),
         format!("pin_r {}", PIN.0),
         format!("pin_z {}", PIN.1),
-        format!("psi0 {:?}", state.fields.at(4, grid.idx(PIN.0, PIN.1))),
+        format!(
+            "psi0 {:?}",
+            state.fields[Field::Psi][grid.idx(PIN.0, PIN.1)]
+        ),
         format!("omega {omega:?}"),
     ];
     for line in header {
         text.push_str(&line);
         text.push('\n');
     }
-    for (k, name) in FIELD_NAMES.iter().enumerate() {
+    for (name, field) in FIELD_NAMES.iter().zip(Field::ALL) {
         let _ = writeln!(text, "field {name}_f");
-        for value in state.fields.field(k) {
+        for value in &state.fields[field] {
             let _ = writeln!(text, "{value:?}");
         }
     }

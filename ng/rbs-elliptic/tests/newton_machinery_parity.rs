@@ -16,7 +16,9 @@
 //! CARGO_HOME=<cache> cargo test --release -p rbs-elliptic -- --ignored
 //! ```
 
-use rbs_core::grid::Grid2d;
+use rbs_core::field::Field;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
 use rbs_elliptic::assembly::ProblemParams;
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonEvent, NewtonKind, NewtonStatus};
@@ -48,7 +50,7 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 /// N = 32, dr = dz = 0.5 (domain ~16 like the smoke family): the
 /// fast grid for the three-driver path comparison.
 fn n32_setup() -> (Grid2d, SolveState) {
-    let grid = Grid2d::new(36, 36, 2, 0.5, 0.5);
+    let grid = Grid2d::uniform(34, 34, 0.5, 0.5, Order::Four).expect("valid grid");
     let state = initial_guess(&grid, &InitialGuess::l1_smoke());
     (grid, state)
 }
@@ -243,8 +245,8 @@ fn n32_all_drivers_agree_on_the_solution() {
             None => reference = Some(state),
             Some(ref r) => {
                 for k in 0..6 {
-                    let a = state.fields.field(k);
-                    let b = r.fields.field(k);
+                    let a = &state.fields[Field::ALL[k]];
+                    let b = &r.fields[Field::ALL[k]];
                     let max_diff = a
                         .iter()
                         .zip(b)
@@ -297,7 +299,7 @@ fn n32_all_drivers_agree_on_the_solution() {
 #[test]
 #[ignore = "N=64 sparse solve with the restart tail; run with `cargo test --release -p rbs-elliptic -- --ignored`"]
 fn n64_eps12_restart_path_matches_the_oracle() {
-    let grid = Grid2d::new(68, 68, 2, 0.25, 0.25);
+    let grid = Grid2d::uniform(66, 66, 0.25, 0.25, Order::Four).expect("valid grid");
     let params = smoke_params();
     let mut state = initial_guess(&grid, &InitialGuess::l1_smoke());
     let config = NewtonConfig {

@@ -15,7 +15,9 @@
 //! CARGO_HOME=<cache> cargo test --release -p rbs-elliptic -- --ignored
 //! ```
 
-use rbs_core::grid::Grid2d;
+use rbs_core::field::Field;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
 use rbs_elliptic::assembly::ProblemParams;
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonStatus};
@@ -106,7 +108,7 @@ impl<S: LinearSolver> LinearSolver for RowScaledSolver<S> {
 /// fast grid; the fault gates need the machinery exercised, not
 /// oracle parity).
 fn setup() -> (Grid2d, SolveState, ProblemParams) {
-    let grid = Grid2d::new(20, 20, 2, 1.0, 1.0);
+    let grid = Grid2d::uniform(18, 18, 1.0, 1.0, Order::Four).expect("valid grid");
     let state = initial_guess(&grid, &InitialGuess::l1_smoke());
     let params = ProblemParams {
         l: 1,
@@ -184,8 +186,8 @@ fn badly_scaled_jacobian_recovers_affine_invariant() {
     // And the same solution (the faulted block's LU rounding shows at
     // the ~1e-10 absolute level — observed 5.8e-10 on psi itself).
     for k in 0..GNUM {
-        let a = faulted_state.fields.field(k);
-        let b = clean_state.fields.field(k);
+        let a = &faulted_state.fields[Field::ALL[k]];
+        let b = &clean_state.fields[Field::ALL[k]];
         let max_diff = a
             .iter()
             .zip(b)
@@ -243,11 +245,9 @@ fn near_singular_perturbation_fails_gracefully() {
     assert!(state.fields.as_slice().iter().all(|v| v.is_finite()));
     let fresh = initial_guess(&grid, &InitialGuess::l1_smoke());
     for k in 0..GNUM {
-        let max_diff = state
-            .fields
-            .field(k)
+        let max_diff = state.fields[Field::ALL[k]]
             .iter()
-            .zip(fresh.fields.field(k))
+            .zip(&fresh.fields[Field::ALL[k]])
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
         assert_eq!(max_diff, 0.0, "field {k} moved off the ansatz");
