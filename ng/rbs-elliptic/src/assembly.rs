@@ -574,6 +574,12 @@ impl Assembler {
                     cursor += 1;
                 }
             }
+            debug_assert_eq!(
+                cursor,
+                pattern.row_ptrs[plan.row + 1],
+                "values walk out of step with the pattern after row {}",
+                plan.row
+            );
         }
         debug_assert_eq!(cursor, vals.len());
         Ok(())
@@ -926,14 +932,6 @@ struct RowPlan {
     kind: RowKind,
 }
 
-/// The closure rule `outer(k)` of `rules`, or the interior rule when
-/// there is no such closure (the local copy of the row choice in
-/// `rbs_core::derivative`: the last `half_width` rows use closures,
-/// every other row the interior rule).
-fn outer_or_interior(rules: &Stencils, k: usize) -> &Stencil1d {
-    rules.outer(k).unwrap_or_else(|| rules.interior())
-}
-
 /// The per-axis rule tuple `(rho1, rho2, z1, z2)` of a stencil class:
 /// centered (interior) or semi-one-sided (`outer(1)`, because a stencil
 /// row never sits on the last cell) per axis.
@@ -942,17 +940,21 @@ fn class_rules<'a>(
     second: &'a Stencils,
     class: StencilClass,
 ) -> (&'a Stencil1d, &'a Stencil1d, &'a Stencil1d, &'a Stencil1d) {
+    let semi = |rules: &'a Stencils| {
+        let rule = rules.outer(1);
+        debug_assert!(
+            rule.is_some(),
+            "an order-4 rule set always has the outer(1) closure"
+        );
+        rule.unwrap_or_else(|| rules.interior())
+    };
     let (rho_first, rho_second) = match class {
         StencilClass::Cc | StencilClass::Cs => (first.interior(), second.interior()),
-        StencilClass::Sc | StencilClass::Ss => {
-            (outer_or_interior(first, 1), outer_or_interior(second, 1))
-        }
+        StencilClass::Sc | StencilClass::Ss => (semi(first), semi(second)),
     };
     let (z_first, z_second) = match class {
         StencilClass::Cc | StencilClass::Sc => (first.interior(), second.interior()),
-        StencilClass::Cs | StencilClass::Ss => {
-            (outer_or_interior(first, 1), outer_or_interior(second, 1))
-        }
+        StencilClass::Cs | StencilClass::Ss => (semi(first), semi(second)),
     };
     (rho_first, rho_second, z_first, z_second)
 }
@@ -1061,10 +1063,9 @@ fn merged_emits(
 ) -> Vec<MergedEmit> {
     let mut merged: BTreeMap<usize, [f64; 5]> = BTreeMap::new();
     for e in emits.get(class, row) {
-        let (folded_i, sign_i) =
-            column_index(i as isize + e.dr_off as isize, ghost, ParityV2::Even);
-        let (folded_j, sign_j) =
-            column_index(j as isize + e.dz_off as isize, ghost, ParityV2::Even);
+        let parities = Field::ALL[e.g].parities();
+        let (folded_i, sign_i) = column_index(i as isize + e.dr_off as isize, ghost, parities.rho);
+        let (folded_j, sign_j) = column_index(j as isize + e.dz_off as isize, ghost, parities.z);
         let col = e.g * dim + folded_i * nz_total + folded_j;
         let sign = sign_i * sign_j;
         let entry = merged.entry(col).or_default();
@@ -1537,6 +1538,11 @@ pub fn assemble_jacobian(
 /// The weights and first offset of a 5-point boundary rule.
 fn stencil_array(rule: &Stencil1d) -> Result<([f64; 5], i32), AssemblyError> {
     let weights = rule.weights();
+    debug_assert_eq!(
+        rule.weights().len(),
+        5,
+        "order-4 first-derivative boundary rules have 5 points"
+    );
     let array: [f64; 5] = weights.try_into().map_err(|_| AssemblyError::Length {
         what: "boundary stencil weights",
         expected: 5,
@@ -1553,6 +1559,7 @@ fn weight_at_offset(rule: &Stencil1d, offset: i32) -> Result<f64, AssemblyError>
     let at = usize::try_from(index)
         .ok()
         .filter(|&index| index < weights.len());
+    debug_assert!(at.is_some(), "offset {offset} lies inside the rule");
     match at {
         Some(index) => Ok(weights[index]),
         None => Err(AssemblyError::Length {
@@ -1566,6 +1573,10 @@ fn weight_at_offset(rule: &Stencil1d, offset: i32) -> Result<f64, AssemblyError>
 /// The outer closure `outer(k)` of `first`, or an error if a pattern
 /// built at order 4 somehow lacks it.
 fn outer_rule(first: &Stencils, k: usize) -> Result<&Stencil1d, AssemblyError> {
+    debug_assert!(
+        first.outer(k).is_some(),
+        "order-4 first-derivative rules have outer({k})"
+    );
     first.outer(k).ok_or(AssemblyError::Length {
         what: "boundary outer stencil",
         expected: 1,
