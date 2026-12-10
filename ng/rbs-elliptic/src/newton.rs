@@ -1484,7 +1484,7 @@ pub fn classic_newton<S: NewtonSystem>(
 /// already-negated right-hand side — mirroring
 /// `LINEAR_SOLVE_1(du[k], J, f[k])`.
 struct EllipticSystem<'a, S: LinearSolver> {
-    /// The v2 assembler; it owns its copy of the grid.
+    /// The assembler; it owns its copy of the grid.
     assembler: Assembler,
     /// The physical parameters; `xi` follows the iterate.
     params: ProblemParams,

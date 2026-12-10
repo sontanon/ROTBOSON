@@ -42,10 +42,8 @@
 use std::collections::BTreeMap;
 
 use rbs_core::derivative::{DerivativeError, Derivatives, Direction, JetComponent, Jets};
-use rbs_core::field::{Field, FieldError, FieldSet as FieldSetV2, Parities, Parity as ParityV2};
-use rbs_core::fields::FieldSet;
-use rbs_core::grid::Grid2d;
-use rbs_core::mesh::{Axis, Edge, Grid2d as Grid2dV2, GridError, Map as CoreMap};
+use rbs_core::field::{Field, FieldError, FieldSet, Parities, Parity};
+use rbs_core::mesh::{Axis, Grid2d, GridError, Map as CoreMap};
 use rbs_core::stencil::{Derivative, Order, Stencil1d, StencilError, Stencils};
 use rbs_linalg::CsrMatrix;
 
@@ -96,7 +94,7 @@ impl ProblemParams {
     }
 }
 
-/// Everything that can go wrong in the v2 residual assembly.
+/// Everything that can go wrong in the residual and Jacobian assembly.
 #[derive(Debug, thiserror::Error)]
 pub enum AssemblyError {
     /// A derivative sweep failed.
@@ -114,9 +112,6 @@ pub enum AssemblyError {
     /// The assembler currently supports fourth order only.
     #[error("assembly supports order 4 only, got {0}")]
     UnsupportedOrder(Order),
-    /// The transitional facade supports two ghost layers (order 4) only.
-    #[error("transitional facade supports ghost=2 (order 4), got {0}")]
-    UnsupportedGhost(usize),
     /// The fixed-phi anchor is not an interior grid point.
     #[error("fixed-phi anchor ({i}, {j}) lies outside the interior grid")]
     FixedPhiOutsideInterior {
@@ -148,7 +143,7 @@ pub enum AssemblyError {
     },
 }
 
-/// The v2-native residual assembler: [`Derivatives::jets_into`] for the
+/// The residual and Jacobian assembler: [`Derivatives::jets_into`] for the
 /// physical jets, the `order + 2` regularization auxiliaries through
 /// [`Derivatives::derivative_into`], and the physical residual kernel
 /// scaled by the local cell area ([`DRIVER_RESCALE`] times
@@ -156,7 +151,7 @@ pub enum AssemblyError {
 #[derive(Debug, Clone)]
 pub struct Assembler {
     /// The grid the assembler (and its derivative operator) was built for.
-    grid: Grid2dV2,
+    grid: Grid2d,
     /// The physical derivative operator on `grid` (closure accuracy equal
     /// to the grid order, `q = p`, as the C).
     derivatives: Derivatives,
@@ -179,7 +174,7 @@ impl Assembler {
     /// order (the `order + 2` auxiliaries, boundary rows and the C
     /// pattern logic are order-4/C-parity in NR-21), and the errors of
     /// [`Derivatives::new`] otherwise.
-    pub fn new(grid: &Grid2dV2) -> Result<Self, AssemblyError> {
+    pub fn new(grid: &Grid2d) -> Result<Self, AssemblyError> {
         if grid.order() != Order::Four {
             return Err(AssemblyError::UnsupportedOrder(grid.order()));
         }
@@ -197,7 +192,7 @@ impl Assembler {
 
     /// The grid this assembler was built for.
     #[must_use]
-    pub fn grid(&self) -> &Grid2dV2 {
+    pub fn grid(&self) -> &Grid2d {
         &self.grid
     }
 
@@ -234,8 +229,8 @@ impl Assembler {
     /// Assemble the residual of `fields` into `f` (field-major, length
     /// `GNUM * dim + 1`, the omega slot last), using the physical jets
     /// on the real cells, the `order + 2` auxiliaries for the lambda
-    /// equation, and the Robin/decay boundary rows -- the v2 twin of
-    /// the C `rhs` sweep.
+    /// equation, and the Robin/decay boundary rows -- the port of the
+    /// C `rhs` sweep.
     ///
     /// # Errors
     ///
@@ -243,7 +238,7 @@ impl Assembler {
     /// values, and the errors of the derivative sweeps otherwise.
     pub fn residual_into(
         &mut self,
-        fields: &FieldSetV2,
+        fields: &FieldSet,
         params: &ProblemParams,
         f: &mut [f64],
     ) -> Result<(), AssemblyError> {
@@ -268,8 +263,8 @@ impl Assembler {
         // Regularization auxiliaries: order + 2 radial derivatives of
         // log(alpha) and log(h), rescaled into Dr(alpha)/r and Dr(H)/r
         // (the `REGULARIZATION_AUXILIARIES` block of `src/rhs.c`). Only
-        // the real cells are rescaled (the v1 loop covered the ghosts
-        // too); the v2 sweeps never read auxiliary ghosts.
+        // the real cells are rescaled (the C loop covers the ghosts
+        // too); the derivative sweeps never read auxiliary ghosts.
         self.derivatives.derivative_into(
             Direction::Rho,
             Derivative::First,
@@ -306,8 +301,8 @@ impl Assembler {
         // The auxiliary as a function is even (odd derivative times the
         // odd `1/r`), hence the even/even input parity.
         let aux_parities = Parities {
-            rho: ParityV2::Even,
-            z: ParityV2::Even,
+            rho: Parity::Even,
+            z: Parity::Even,
         };
         for k in 0..2 {
             self.derivatives.derivative_into(
@@ -338,7 +333,7 @@ impl Assembler {
         }
 
         // Outer-boundary Robin/decay rows: top row, right column, corner
-        // (the v1 order).
+        // (the C order).
         for i in g..nr - 1 {
             self.boundary_row(params, w, f, i, nz - 1);
         }
@@ -361,7 +356,7 @@ impl Assembler {
     /// As [`Assembler::residual_into`].
     pub fn residual(
         &mut self,
-        fields: &FieldSetV2,
+        fields: &FieldSet,
         params: &ProblemParams,
     ) -> Result<Vec<f64>, AssemblyError> {
         let mut f = vec![0.0; GNUM * self.grid.dim() + 1];
@@ -370,7 +365,7 @@ impl Assembler {
     }
 
     /// Assemble the Jacobian values for `fields` into `vals` (parallel
-    /// to `pattern.col_inds`), the v2 twin of `csr_gen_jacobian`:
+    /// to `pattern.col_inds`), the port of `csr_gen_jacobian`:
     /// physical jets through [`jacobian_physical`], the analytic
     /// order-`p` lambda chain folded by that kernel (so the lambda
     /// rows stay C-like -- making them exact is NR-24), the transpose
@@ -394,7 +389,7 @@ impl Assembler {
     pub fn jacobian_values_into(
         &mut self,
         pattern: &JacobianPattern,
-        fields: &FieldSetV2,
+        fields: &FieldSet,
         params: &ProblemParams,
         vals: &mut [f64],
     ) -> Result<(), AssemblyError> {
@@ -413,7 +408,7 @@ impl Assembler {
     fn jacobian_values_into_inner(
         &mut self,
         pattern: &JacobianPattern,
-        fields: &FieldSetV2,
+        fields: &FieldSet,
         params: &ProblemParams,
         vals: &mut [f64],
     ) -> Result<(), AssemblyError> {
@@ -440,7 +435,7 @@ impl Assembler {
         self.derivatives.jets_into(fields, &mut self.jets)?;
         // The decay rows sample psi directly along the boundary rules, which reach
         // the ghost cells near the symmetry edges: read a ghost-filled copy, so the
-        // v2 contract (input ghosts are never read) holds here too.
+        // assembly contract (input ghosts are never read) holds here too.
         self.scratch.copy_from_slice(&fields[Field::Psi]);
         self.grid
             .fill_ghosts(&mut self.scratch, Field::Psi.parities())?;
@@ -535,8 +530,8 @@ impl Assembler {
         // transpose of `u_rho = iota * h^-1 * sum w1 u` and
         // `u_rhorho = iota^2 * h^-2 * sum w2 u - kappa *
         // h^-1 * sum w1 u` (likewise on z), times the cell
-        // area -- the exact analogue of the old subtype
-        // kernel's pre-scaled columns.
+        // area -- the analogue of the step-scaled subtype
+        // columns of the C kernels (`src/csr_vars.c`).
         let area = self.grid.cell_area(i, j);
         let a_rho = area / h_rho;
         let a_z = area / h_z;
@@ -584,7 +579,7 @@ impl Assembler {
     /// As [`Assembler::jacobian_values_into`].
     pub fn jacobian(
         &mut self,
-        fields: &FieldSetV2,
+        fields: &FieldSet,
         params: &ProblemParams,
     ) -> Result<CsrMatrix, AssemblyError> {
         let pattern = JacobianPattern::new(&self.grid, params)?;
@@ -630,128 +625,6 @@ impl Assembler {
             f[k * dim + idx] = vals[k];
         }
     }
-}
-
-/// The v2 grid with the same totals, steps, and ghost layers as the v1
-/// `grid` (which is exactly a uniform order-4 grid: `n_cells = total -
-/// ghost` on each axis).
-///
-/// # Errors
-///
-/// [`AssemblyError::UnsupportedGhost`] unless `ghost == 2`, and the
-/// errors of building the v2 axes/grid otherwise (in particular fewer
-/// than 8 cells per axis).
-pub fn uniform_grid_from_v1(grid: &Grid2d) -> Result<Grid2dV2, AssemblyError> {
-    if grid.ghost() != 2 {
-        return Err(AssemblyError::UnsupportedGhost(grid.ghost()));
-    }
-    let rho = Axis::new(
-        grid.nr_total() - 2,
-        CoreMap::Uniform { step: grid.dr() },
-        Edge::Symmetry,
-        Edge::Outer,
-        Order::Four,
-    )?;
-    let z = Axis::new(
-        grid.nz_total() - 2,
-        CoreMap::Uniform { step: grid.dz() },
-        Edge::Symmetry,
-        Edge::Outer,
-        Order::Four,
-    )?;
-    Ok(Grid2dV2::new(rho, z, Order::Four)?)
-}
-
-/// Transitional v1 facade conversion (deleted in NR-23 after NR-22a):
-/// the v1 signatures are infallible, so a conversion failure panics
-/// here instead of propagating.
-///
-/// # Panics
-///
-/// Panics with the underlying [`AssemblyError`]: for example a v1
-/// grid that cannot be represented at order 4, or buffers built for
-/// another grid.
-#[track_caller]
-fn facade<T>(result: Result<T, AssemblyError>) -> T {
-    match result {
-        Ok(v) => v,
-        Err(e) => panic!("transitional v1 facade: {e}"),
-    }
-}
-
-/// Reusable workspace behind the transitional v1 facade: the v2
-/// assembler plus the fields copied into its layout (deleted in NR-23
-/// after NR-22a moves the callers).
-#[derive(Debug, Clone)]
-pub struct Workspace {
-    /// The v2 assembler behind the transitional v1 facade.
-    assembler: Assembler,
-    /// The current fields copied into v2 layout for `assembler`.
-    fields_v2: FieldSetV2,
-}
-
-impl Workspace {
-    /// Allocate a workspace for `grid`.
-    ///
-    /// # Panics
-    ///
-    /// Panics through the transitional v1 facade if `grid` cannot be
-    /// represented at order 4 (ghost != 2, or fewer than 8 cells per
-    /// axis -- see [`uniform_grid_from_v1`]).
-    #[must_use]
-    pub fn new(grid: &Grid2d) -> Self {
-        let assembler =
-            facade(uniform_grid_from_v1(grid).and_then(|grid_v2| Assembler::new(&grid_v2)));
-        let fields_v2 = FieldSetV2::zeros(assembler.grid());
-        Self {
-            assembler,
-            fields_v2,
-        }
-    }
-}
-
-/// Copy v1 `fields` into the workspace's v2 layout (identical layouts).
-///
-/// # Errors
-///
-/// [`AssemblyError::Length`] if `fields` was built for a different grid.
-fn copy_into_v2(fields: &FieldSet, into: &mut FieldSetV2) -> Result<(), AssemblyError> {
-    let (source, target) = (fields.as_slice(), into.as_mut_slice());
-    if source.len() != target.len() {
-        return Err(AssemblyError::Length {
-            what: "facade fields",
-            expected: target.len(),
-            actual: source.len(),
-        });
-    }
-    target.copy_from_slice(source);
-    Ok(())
-}
-
-/// Assemble the global residual (the `rhs` port), field-major like the C
-/// `f` array with the omega slot last: length `GNUM * dim + 1`,
-/// `f[w_idx] = 0`.
-///
-/// Transitional v1 facade: copies `fields` into the v2 layout of the
-/// workspace's [`Assembler`] (one memcpy -- the layouts are identical)
-/// and routes through the v2 residual assembly (deleted in NR-23 after
-/// NR-22a moves the callers).
-///
-/// # Panics
-///
-/// Panics through the transitional facade if the v2 assembly fails (see
-/// [`uniform_grid_from_v1`]); `ws` must have been built for `grid`.
-#[must_use]
-pub fn assemble_residual(
-    grid: &Grid2d,
-    fields: &FieldSet,
-    params: &ProblemParams,
-    ws: &mut Workspace,
-) -> Vec<f64> {
-    facade(copy_into_v2(fields, &mut ws.fields_v2));
-    let mut f = vec![0.0; GNUM * grid.dim() + 1];
-    facade(ws.assembler.residual_into(&ws.fields_v2, params, &mut f));
-    f
 }
 
 // ---------------------------------------------------------------------------
@@ -847,7 +720,7 @@ impl StencilClass {
 /// cell `2g - 1 - m` with the parity sign (the mirror rule of
 /// `rbs_core::derivative`, restricted to virtual cells; NR-24's
 /// lambda-chain fold reuses it).
-fn column_index(m: isize, ghost: usize, parity: ParityV2) -> (usize, f64) {
+fn column_index(m: isize, ghost: usize, parity: Parity) -> (usize, f64) {
     if m >= 0 {
         (m as usize, 1.0)
     } else {
@@ -1072,8 +945,7 @@ fn merged_emits(
 /// The fixed CSR structure of the 6-field Jacobian plus the omega row:
 /// the Rust mirror of `csr_allocate` + the `ia`/`ja` fills of
 /// `csr_gen_jacobian`. Values are refreshed per iterate with
-/// [`Assembler::jacobian_values_into`] (the v2 path) or
-/// [`assemble_jacobian_values`] (the facade).
+/// [`Assembler::jacobian_values_into`].
 #[derive(Debug, Clone)]
 pub struct JacobianPattern {
     /// Row count (`GNUM * dim + 1`).
@@ -1100,7 +972,7 @@ pub struct JacobianPattern {
 }
 
 impl JacobianPattern {
-    /// Build the pattern for the v2 `grid` and `params` (the omega
+    /// Build the pattern for `grid` and `params` (the omega
     /// constraint column comes from `params.fixed_phi`), from the
     /// order-4 `Stencils` -- the same stencil source the residual's
     /// [`Derivatives`] uses, so pattern and values cannot desync.
@@ -1112,7 +984,7 @@ impl JacobianPattern {
     /// [`AssemblyError::FixedPhiOutsideInterior`] if
     /// `params.fixed_phi` is not an interior grid point, and the errors
     /// of building the stencils otherwise.
-    pub fn new(grid: &Grid2dV2, params: &ProblemParams) -> Result<Self, AssemblyError> {
+    pub fn new(grid: &Grid2d, params: &ProblemParams) -> Result<Self, AssemblyError> {
         if grid.order() != Order::Four {
             return Err(AssemblyError::UnsupportedOrder(grid.order()));
         }
@@ -1128,36 +1000,6 @@ impl JacobianPattern {
         )
     }
 
-    /// Build the pattern for the v1 `grid` and `params` (the omega
-    /// constraint column comes from `params.fixed_phi`).
-    ///
-    /// Transitional v1 facade: the pattern is built from the grid
-    /// totals and the `Stencils` alone -- no v2 [`Grid2dV2`] is
-    /// constructed, so tiny grids the v2 grid would reject (fewer
-    /// than 8 cells per axis) still build their counts.
-    ///
-    /// # Panics
-    ///
-    /// Panics through the transitional facade if the fixed-phi anchor
-    /// lies outside the interior (see [`facade`]).
-    #[must_use]
-    pub fn build(grid: &Grid2d, params: &ProblemParams) -> Self {
-        let first = facade(
-            Stencils::for_order(Derivative::First, Order::Four).map_err(AssemblyError::from),
-        );
-        let second = facade(
-            Stencils::for_order(Derivative::Second, Order::Four).map_err(AssemblyError::from),
-        );
-        facade(build_pattern(
-            grid.nr_total(),
-            grid.nz_total(),
-            grid.ghost(),
-            &first,
-            &second,
-            params,
-        ))
-    }
-
     /// Stored entries (the C `nnz`).
     #[must_use]
     pub fn nnz(&self) -> usize {
@@ -1165,12 +1007,10 @@ impl JacobianPattern {
     }
 }
 
-/// Build a pattern from grid totals alone: the one internal builder
-/// behind both [`JacobianPattern::new`] (v2 grid) and the facade
-/// [`JacobianPattern::build`] (v1 totals, no v2 grid constructed).
-/// The emit weights come from `stencils`; the row classification and
-/// boundary offsets are the C order-4 ones, which is why the public
-/// builders refuse other orders.
+/// Build a pattern from grid totals alone: the internal builder behind
+/// [`JacobianPattern::new`]. The emit weights come from `stencils`; the
+/// row classification and boundary offsets are the C order-4 ones, which
+/// is why [`JacobianPattern::new`] refuses other orders.
 fn build_pattern(
     nr_total: usize,
     nz_total: usize,
@@ -1478,57 +1318,6 @@ fn ias(off: i32, base: usize) -> usize {
     (base as i64 + i64::from(off)) as usize
 }
 
-/// Refresh the Jacobian values for `fields` into `vals` (parallel to
-/// [`JacobianPattern::col_inds`]), the `csr_gen_jacobian` port. The
-/// pattern is fixed; only values change between iterates.
-///
-/// Transitional v1 facade: copies `fields` into the workspace's v2
-/// layout and routes through [`Assembler::jacobian_values_into`]
-/// (the workspace's grid is the one `grid` was converted from at
-/// [`Workspace::new`], and the pattern's dims are checked against it
-/// there). `grid` is unused; the workspace carries its own grid.
-///
-/// # Panics
-///
-/// Panics through the transitional facade if the v2 assembly fails
-/// (see [`uniform_grid_from_v1`]).
-pub fn assemble_jacobian_values(
-    pattern: &JacobianPattern,
-    _grid: &Grid2d,
-    fields: &FieldSet,
-    params: &ProblemParams,
-    ws: &mut Workspace,
-    vals: &mut [f64],
-) {
-    facade(copy_into_v2(fields, &mut ws.fields_v2));
-    facade(
-        ws.assembler
-            .jacobian_values_into(pattern, &ws.fields_v2, params, vals),
-    );
-}
-
-/// Assemble the full Jacobian (pattern + values) in one call -- the
-/// `csr_gen_jacobian` convenience form used by tests and one-shot
-/// drivers; the Newton loop keeps the pattern across iterations.
-#[must_use]
-pub fn assemble_jacobian(
-    grid: &Grid2d,
-    fields: &FieldSet,
-    params: &ProblemParams,
-    ws: &mut Workspace,
-) -> CsrMatrix {
-    let pattern = JacobianPattern::build(grid, params);
-    let mut vals = vec![0.0; pattern.col_inds.len()];
-    assemble_jacobian_values(&pattern, grid, fields, params, ws, &mut vals);
-    CsrMatrix {
-        nrows: pattern.nrows,
-        ncols: pattern.ncols,
-        row_ptrs: pattern.row_ptrs.clone(),
-        col_inds: pattern.col_inds.clone(),
-        vals,
-    }
-}
-
 /// The weights and first offset of a 5-point boundary rule.
 fn stencil_array(rule: &Stencil1d) -> Result<([f64; 5], i32), AssemblyError> {
     let weights = rule.weights();
@@ -1587,7 +1376,7 @@ fn outer_rule(first: &Stencils, k: usize) -> Result<&Stencil1d, AssemblyError> {
 #[allow(clippy::too_many_arguments)]
 fn boundary_vals(
     first: &Stencils,
-    grid: &Grid2dV2,
+    grid: &Grid2d,
     psi: &[f64],
     params: &ProblemParams,
     gnum: usize,
@@ -1739,685 +1528,11 @@ fn boundary_vals(
     Ok(())
 }
 
-/// The verbatim pre-v2 (v1) assembly, kept only as the entrywise
-/// reference for the tests below: self-contained copies of the old
-/// `Workspace::recompute` (over `rbs_core::diff`), the old emit
-/// construction from the `stencils.rs` tables, the hand-extracted
-/// `JAC_NZ` table, `step_scale`, and the old `jacobian_subtypes`
-/// scatter. Deleted in NR-23 together with the residual reference.
-#[cfg(test)]
-mod reference_v1 {
-    use super::{
-        ias, is_decay, BoundaryAxis, ProblemParams, RowKind, StencilClass, DRIVER_RESCALE,
-    };
-    use crate::generated::kernels::{
-        jacobian_subtypes, residual_boundary, residual_interior, BoundaryPoint, JacobianPoint,
-        ResidualPoint, GNUM, JAC_COLS,
-    };
-    use rbs_core::diff::{diff1r, diff1z, diff2r, diff2z, Parity};
-    use rbs_core::fields::{FieldSet, NUM_FIELDS};
-    use rbs_core::grid::Grid2d;
-    use rbs_core::stencils::{
-        stencil_4th_cc, stencil_4th_cs, stencil_4th_sc, stencil_4th_ss, StencilPoint, NUM_SUBTYPES,
-    };
-
-    /// Structural nonzeros of the subtype Jacobian rows (the copy of
-    /// the table the v2 assembly replaced with `JACOBIAN_STRUCTURE`).
-    pub(super) const JAC_NZ: [[bool; JAC_COLS]; GNUM] = [
-        [
-            true, true, true, true, true, true, true, true, false, false, true, true, true, false,
-            false, true, false, false, false, false, true, false, false, false, false, false,
-            false, false, false, false, true,
-        ], // residual 0
-        [
-            false, true, true, false, false, true, true, true, true, true, true, true, true, false,
-            false, true, false, false, false, false, true, false, false, false, false, false,
-            false, false, false, false, true,
-        ], // residual 1
-        [
-            true, true, true, false, false, false, true, true, false, false, true, true, true,
-            true, true, true, false, false, false, false, true, false, false, false, false, false,
-            false, false, false, false, false,
-        ], // residual 2
-        [
-            true, true, true, false, false, true, true, true, false, false, true, true, true,
-            false, false, true, false, false, true, true, true, true, true, false, false, false,
-            false, false, false, false, true,
-        ], // residual 3
-        [
-            true, true, true, false, false, true, false, false, false, false, true, true, true,
-            false, false, true, false, false, false, false, true, true, true, true, true, true,
-            false, false, false, false, true,
-        ], // residual 4
-        [
-            true, true, true, true, false, false, true, true, false, false, true, true, true, true,
-            false, false, false, false, false, false, true, true, false, false, false, true, true,
-            true, true, true, false,
-        ], // residual 5
-    ];
-
-    /// Fourth-order Fornberg weights of the old boundary rows
-    /// (`csr_robin.c`): centered D1 (offsets -2..2), one-sided S1
-    /// (offsets -4..0) and semi-onesided SO1 (offsets -3..1).
-    const D1_4: [f64; 5] = [1.0 / 12.0, -2.0 / 3.0, 0.0, 2.0 / 3.0, -1.0 / 12.0];
-    const S1_4: [f64; 5] = [0.25, -4.0 / 3.0, 3.0, -4.0, 25.0 / 12.0];
-    const SO1_4: [f64; 5] = [-1.0 / 12.0, 0.5, -1.5, 5.0 / 6.0, 0.25];
-
-    /// The old v1 derivative workspace: physical derivative grids of
-    /// the six fields plus the two regularization auxiliaries.
-    #[derive(Debug, Clone)]
-    pub(super) struct ReferenceWorkspace {
-        /// `Dr_u`: physical radial first derivatives, field-major.
-        dr_u: Vec<f64>,
-        /// `Dz_u`: physical axial first derivatives, field-major.
-        dz_u: Vec<f64>,
-        /// `Drr_u`: physical radial second derivatives, field-major.
-        drr_u: Vec<f64>,
-        /// `Dzz_u`: physical axial second derivatives, field-major.
-        dzz_u: Vec<f64>,
-        /// `u_aux`: the regularization auxiliaries `u6 = Dr(alpha)/r`
-        /// and `u7 = Dr(H)/r` (order + 2, rescaled).
-        u_aux: Vec<f64>,
-        /// `Dr_u_aux`: radial derivatives of the auxiliaries.
-        dr_u_aux: Vec<f64>,
-        /// Scratch field for the order + 2 log-derivative pass.
-        scratch: Vec<f64>,
-    }
-
-    impl ReferenceWorkspace {
-        /// Allocate a reference workspace for `grid`.
-        #[must_use]
-        pub(super) fn new(grid: &Grid2d) -> Self {
-            let dim = grid.dim();
-            Self {
-                dr_u: vec![0.0; NUM_FIELDS * dim],
-                dz_u: vec![0.0; NUM_FIELDS * dim],
-                drr_u: vec![0.0; NUM_FIELDS * dim],
-                dzz_u: vec![0.0; NUM_FIELDS * dim],
-                u_aux: vec![0.0; 2 * dim],
-                dr_u_aux: vec![0.0; 2 * dim],
-                scratch: vec![0.0; dim],
-            }
-        }
-
-        /// Recompute all derivative grids for `fields` at `order`
-        /// (the auxiliaries at `order + 2`, as in `src/rhs.c`) --
-        /// the verbatim old `Workspace::recompute` body.
-        #[allow(clippy::missing_panics_doc)]
-        pub(super) fn recompute(&mut self, grid: &Grid2d, fields: &FieldSet, order: u32) {
-            let dim = grid.dim();
-            for k in 0..NUM_FIELDS {
-                diff1r(
-                    grid,
-                    &mut self.dr_u[k * dim..(k + 1) * dim],
-                    fields.field(k),
-                    Parity::Even,
-                    order,
-                );
-            }
-            for k in 0..NUM_FIELDS {
-                diff1z(
-                    grid,
-                    &mut self.dz_u[k * dim..(k + 1) * dim],
-                    fields.field(k),
-                    Parity::Even,
-                    order,
-                );
-            }
-            for k in 0..NUM_FIELDS {
-                diff2r(
-                    grid,
-                    &mut self.drr_u[k * dim..(k + 1) * dim],
-                    fields.field(k),
-                    Parity::Even,
-                    order,
-                );
-            }
-            for k in 0..NUM_FIELDS {
-                diff2z(
-                    grid,
-                    &mut self.dzz_u[k * dim..(k + 1) * dim],
-                    fields.field(k),
-                    Parity::Even,
-                    order,
-                );
-            }
-
-            // Regularization auxiliaries: order + 2 radial derivatives
-            // of log(alpha) and log(h), rescaled into Dr(alpha)/r and
-            // Dr(H)/r. The rescale loop covers the ghost rows too
-            // (negative r there); those values are never read.
-            diff1r(
-                grid,
-                &mut self.scratch,
-                fields.field(0),
-                Parity::Even,
-                order + 2,
-            );
-            for i in 0..grid.nr_total() {
-                let r = grid.r(i);
-                for j in 0..grid.nz_total() {
-                    let idx = grid.idx(i, j);
-                    self.u_aux[idx] = self.scratch[idx] * fields.at(0, idx).exp() / r;
-                }
-            }
-            diff1r(
-                grid,
-                &mut self.scratch,
-                fields.field(2),
-                Parity::Even,
-                order + 2,
-            );
-            for i in 0..grid.nr_total() {
-                let r = grid.r(i);
-                for j in 0..grid.nz_total() {
-                    let idx = grid.idx(i, j);
-                    self.u_aux[dim + idx] =
-                        self.scratch[idx] * 2.0 * (2.0 * fields.at(2, idx)).exp() / r;
-                }
-            }
-            let (out0, out1) = self.dr_u_aux.split_at_mut(dim);
-            diff1r(grid, out0, &self.u_aux[..dim], Parity::Even, order + 2);
-            diff1r(grid, out1, &self.u_aux[dim..], Parity::Even, order + 2);
-        }
-
-        /// Points per grid function.
-        #[must_use]
-        fn dim(&self) -> usize {
-            self.dr_u.len() / NUM_FIELDS
-        }
-
-        /// Physical `Dr_u` value of field `k` at flat index `idx`.
-        #[must_use]
-        fn dr(&self, k: usize, idx: usize) -> f64 {
-            self.dr_u[k * self.dim() + idx]
-        }
-
-        /// Physical `Dz_u` value of field `k` at flat index `idx`.
-        #[must_use]
-        fn dz(&self, k: usize, idx: usize) -> f64 {
-            self.dz_u[k * self.dim() + idx]
-        }
-
-        /// Physical `Drr_u` value of field `k` at flat index `idx`.
-        #[must_use]
-        fn drr(&self, k: usize, idx: usize) -> f64 {
-            self.drr_u[k * self.dim() + idx]
-        }
-
-        /// Physical `Dzz_u` value of field `k` at flat index `idx`.
-        #[must_use]
-        fn dzz(&self, k: usize, idx: usize) -> f64 {
-            self.dzz_u[k * self.dim() + idx]
-        }
-    }
-
-    /// One old emit entry: source field, stencil offset, and the
-    /// merged step-scaled subtype weights `[u, dRu, dZu, dRRu, dZZu]`.
-    pub(super) struct RefEmit {
-        /// Source field of the column.
-        pub(super) g: usize,
-        /// Radial offset in cells.
-        pub(super) dr_off: i32,
-        /// Axial offset in cells.
-        pub(super) dz_off: i32,
-        /// Merged step-scaled subtype weights.
-        pub(super) w: [f64; NUM_SUBTYPES],
-    }
-
-    /// The old `_emit_csr` membership rule against the copied table.
-    fn pt_has_entry(row: usize, g: usize, pt: &StencilPoint) -> bool {
-        (0..NUM_SUBTYPES).any(|k| JAC_NZ[row][g * NUM_SUBTYPES + k] && pt.coeffs[k] != 0.0)
-    }
-
-    /// The old emit list of one stencil class for residual `row`,
-    /// built from the `stencils.rs` tables (the C `ja` sequence).
-    pub(super) fn old_emits(class: StencilClass, row: usize) -> Vec<RefEmit> {
-        let stencil = match class {
-            StencilClass::Cc => stencil_4th_cc(),
-            StencilClass::Cs => stencil_4th_cs(),
-            StencilClass::Sc => stencil_4th_sc(),
-            StencilClass::Ss => stencil_4th_ss(),
-        };
-        let mut list = Vec::new();
-        for g in 0..GNUM {
-            for pt in stencil.points {
-                if pt_has_entry(row, g, pt) {
-                    list.push(RefEmit {
-                        g,
-                        dr_off: pt.dr_off,
-                        dz_off: pt.dz_off,
-                        w: pt.coeffs,
-                    });
-                }
-            }
-        }
-        list
-    }
-
-    /// Step-scale one subtype column of the reference workspace.
-    fn step_scale_ref(h: f64, ws: &ReferenceWorkspace, which: usize, idx: usize) -> [f64; GNUM] {
-        let src = match which {
-            0 => &ws.dr_u,
-            1 => &ws.dz_u,
-            2 => &ws.drr_u,
-            _ => &ws.dzz_u,
-        };
-        let dim = ws.dim();
-        let mut out = [0.0; GNUM];
-        for (k, v) in out.iter_mut().enumerate() {
-            *v = h * src[k * dim + idx];
-        }
-        out
-    }
-
-    /// Write the six `rhs_bdry` rows at one outer-boundary point from
-    /// the reference workspace (the verbatim old helper).
-    fn write_boundary_row_ref(
-        grid: &Grid2d,
-        fields: &FieldSet,
-        params: &ProblemParams,
-        ws: &ReferenceWorkspace,
-        f: &mut [f64],
-        i: usize,
-        j: usize,
-    ) {
-        let dim = grid.dim();
-        let idx = grid.idx(i, j);
-        let p = BoundaryPoint {
-            u: [
-                fields.at(0, idx),
-                fields.at(1, idx),
-                fields.at(2, idx),
-                fields.at(3, idx),
-                fields.at(4, idx),
-                fields.at(5, idx),
-            ],
-            dr_u: [
-                ws.dr(0, idx),
-                ws.dr(1, idx),
-                ws.dr(2, idx),
-                ws.dr(3, idx),
-                ws.dr(4, idx),
-                ws.dr(5, idx),
-            ],
-            dz_u: [
-                ws.dz(0, idx),
-                ws.dz(1, idx),
-                ws.dz(2, idx),
-                ws.dz(3, idx),
-                ws.dz(4, idx),
-                ws.dz(5, idx),
-            ],
-            r: grid.r(i),
-            z: grid.z(j),
-            dr: grid.dr(),
-            dz: grid.dz(),
-            l: params.l as f64,
-            m: params.m,
-            w: params.omega(),
-            rescale: DRIVER_RESCALE,
-        };
-        let vals = residual_boundary(&p);
-        for k in 0..GNUM {
-            f[k * dim + idx] = vals[k];
-        }
-    }
-
-    /// The verbatim pre-v2 residual assembly (the old
-    /// `assemble_residual` body over the reference workspace and
-    /// `residual_interior`): the reference for the entrywise
-    /// residual test.
-    pub(super) fn residual_reference_v1(
-        grid: &Grid2d,
-        fields: &FieldSet,
-        params: &ProblemParams,
-        ws: &mut ReferenceWorkspace,
-    ) -> Vec<f64> {
-        let dim = grid.dim();
-        let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
-        ws.recompute(grid, fields, 4);
-        let w = params.omega();
-        let l = params.l as f64;
-        let mut f = vec![0.0; GNUM * dim + 1];
-
-        for i in g..nr - 1 {
-            let r = grid.r(i);
-            for j in g..nz - 1 {
-                let idx = grid.idx(i, j);
-                let p = ResidualPoint {
-                    u: [
-                        fields.at(0, idx),
-                        fields.at(1, idx),
-                        fields.at(2, idx),
-                        fields.at(3, idx),
-                        fields.at(4, idx),
-                        fields.at(5, idx),
-                    ],
-                    dr_u: [
-                        ws.dr(0, idx),
-                        ws.dr(1, idx),
-                        ws.dr(2, idx),
-                        ws.dr(3, idx),
-                        ws.dr(4, idx),
-                        ws.dr(5, idx),
-                    ],
-                    dz_u: [
-                        ws.dz(0, idx),
-                        ws.dz(1, idx),
-                        ws.dz(2, idx),
-                        ws.dz(3, idx),
-                        ws.dz(4, idx),
-                        ws.dz(5, idx),
-                    ],
-                    drr_u: [
-                        ws.drr(0, idx),
-                        ws.drr(1, idx),
-                        ws.drr(2, idx),
-                        ws.drr(3, idx),
-                        ws.drr(4, idx),
-                        ws.drr(5, idx),
-                    ],
-                    dzz_u: [
-                        ws.dzz(0, idx),
-                        ws.dzz(1, idx),
-                        ws.dzz(2, idx),
-                        ws.dzz(3, idx),
-                        ws.dzz(4, idx),
-                        ws.dzz(5, idx),
-                    ],
-                    dr_aux: [ws.dr_u_aux[idx], ws.dr_u_aux[dim + idx]],
-                    dr: grid.dr(),
-                    dz: grid.dz(),
-                    r,
-                    l,
-                    m: params.m,
-                    w,
-                    q1: params.q1,
-                    q2: params.q2,
-                    rescale: DRIVER_RESCALE,
-                };
-                let vals = residual_interior(&p);
-                for k in 0..GNUM {
-                    f[k * dim + idx] = vals[k];
-                }
-            }
-        }
-
-        for i in g..nr - 1 {
-            write_boundary_row_ref(grid, fields, params, ws, &mut f, i, nz - 1);
-        }
-        for j in g..nz - 1 {
-            write_boundary_row_ref(grid, fields, params, ws, &mut f, nr - 1, j);
-        }
-        write_boundary_row_ref(grid, fields, params, ws, &mut f, nr - 1, nz - 1);
-
-        f[GNUM * dim] = 0.0;
-        f
-    }
-
-    /// The verbatim pre-v2 Jacobian value assembly (the old
-    /// `assemble_jacobian_values` body over the reference workspace,
-    /// the table emits, and `jacobian_subtypes`), walked over the
-    /// shared pattern plan: the reference for the entrywise Jacobian
-    /// test.
-    pub(super) fn jacobian_reference_v1(
-        pattern: &super::JacobianPattern,
-        grid: &Grid2d,
-        fields: &FieldSet,
-        params: &ProblemParams,
-        ws: &mut ReferenceWorkspace,
-    ) -> Vec<f64> {
-        ws.recompute(grid, fields, 4);
-        let dim = grid.dim();
-        let nz = grid.nz_total();
-        let (dr, dz) = (grid.dr(), grid.dz());
-        let mut vals = vec![0.0; pattern.col_inds.len()];
-        let mut cursor = 0usize;
-        for plan in &pattern.plan {
-            let row = plan.row;
-            let (gnum, idx) = (row / dim, row % dim);
-            let (i, j) = (idx / nz, idx % nz);
-            match plan.kind {
-                RowKind::Sym { .. } => {
-                    vals[cursor] = 1.0;
-                    vals[cursor + 1] = -1.0;
-                    cursor += 2;
-                }
-                RowKind::Stencil { class } => {
-                    let jp = JacobianPoint {
-                        u: [
-                            fields.at(0, idx),
-                            fields.at(1, idx),
-                            fields.at(2, idx),
-                            fields.at(3, idx),
-                            fields.at(4, idx),
-                            fields.at(5, idx),
-                        ],
-                        d_ru: step_scale_ref(dr, ws, 0, idx),
-                        d_zu: step_scale_ref(dz, ws, 1, idx),
-                        d_rru: step_scale_ref(dr * dr, ws, 2, idx),
-                        d_zzu: step_scale_ref(dz * dz, ws, 3, idx),
-                        ri: grid.ri(i),
-                        dr,
-                        dz,
-                        l: params.l as f64,
-                        m: params.m,
-                        w: params.omega(),
-                        dw_dxi: params.dw_dxi(),
-                        q1: params.q1,
-                        q2: params.q2,
-                    };
-                    let jac = jacobian_subtypes(&jp);
-                    for e in old_emits(class, gnum) {
-                        let mut v = 0.0;
-                        for k in 0..NUM_SUBTYPES {
-                            if e.w[k] != 0.0 {
-                                v += e.w[k] * jac[gnum][e.g * NUM_SUBTYPES + k];
-                            }
-                        }
-                        vals[cursor] = v;
-                        cursor += 1;
-                    }
-                    if JAC_NZ[gnum][JAC_COLS - 1] {
-                        vals[cursor] = jac[gnum][JAC_COLS - 1];
-                        cursor += 1;
-                    }
-                }
-                RowKind::ZBoundary { n, one_sided } => {
-                    boundary_vals_ref(
-                        grid,
-                        fields,
-                        params,
-                        gnum,
-                        i,
-                        j,
-                        BoundaryAxis::Z,
-                        one_sided,
-                        n,
-                        &mut vals,
-                        &mut cursor,
-                    );
-                }
-                RowKind::RBoundary { n, one_sided } => {
-                    boundary_vals_ref(
-                        grid,
-                        fields,
-                        params,
-                        gnum,
-                        i,
-                        j,
-                        BoundaryAxis::R,
-                        one_sided,
-                        n,
-                        &mut vals,
-                        &mut cursor,
-                    );
-                }
-                RowKind::CornerBoundary { n } => {
-                    boundary_vals_ref(
-                        grid,
-                        fields,
-                        params,
-                        gnum,
-                        i,
-                        j,
-                        BoundaryAxis::Corner,
-                        false,
-                        n,
-                        &mut vals,
-                        &mut cursor,
-                    );
-                }
-                RowKind::Omega => {
-                    vals[cursor] = 1.0;
-                    cursor += 1;
-                }
-            }
-        }
-        vals
-    }
-
-    /// The verbatim old boundary-row values (`csr_robin.c` /
-    /// `csr_exp_decay.c` over the hand-written weight tables).
-    #[allow(clippy::too_many_arguments)]
-    fn boundary_vals_ref(
-        grid: &Grid2d,
-        fields: &FieldSet,
-        params: &ProblemParams,
-        gnum: usize,
-        i: usize,
-        j: usize,
-        axis: BoundaryAxis,
-        one_sided: bool,
-        n: f64,
-        vals: &mut [f64],
-        cursor: &mut usize,
-    ) {
-        let (dr, dz) = (grid.dr(), grid.dz());
-        let ri = grid.ri(i);
-        let zi = f64::from(u32::try_from(j).expect("j fits u32")) + 0.5
-            - f64::from(u32::try_from(grid.ghost()).expect("ghost fits u32"));
-        let rr2 = (ri * ri) * dr * dr + (zi * zi) * dz * dz;
-        let rr = rr2.sqrt();
-        let scale = dr * dz / rr2;
-
-        let psi = fields.field(4);
-        let psi_at = |di: i32, dj: i32| psi[grid.idx(ias(di, i), ias(dj, j))];
-
-        let w = params.omega();
-        let m2 = params.m * params.m;
-        let chi = (m2 - w * w).sqrt();
-        let l = params.l as f64;
-
-        let (rw, roff): ([f64; 5], i32) = match axis {
-            BoundaryAxis::Z => {
-                if one_sided {
-                    (SO1_4, -3)
-                } else {
-                    (D1_4, -2)
-                }
-            }
-            _ => (S1_4, -4),
-        };
-        let (zw, zoff): ([f64; 5], i32) = match axis {
-            BoundaryAxis::R => {
-                if one_sided {
-                    (SO1_4, -3)
-                } else {
-                    (D1_4, -2)
-                }
-            }
-            _ => (S1_4, -4),
-        };
-
-        let dr_psi = if is_decay(gnum) {
-            (0..5)
-                .map(|k| rw[k] * psi_at(roff + i32::try_from(k).expect("k fits i32"), 0))
-                .sum::<f64>()
-        } else {
-            0.0
-        };
-        let dz_psi = if is_decay(gnum) {
-            (0..5)
-                .map(|k| zw[k] * psi_at(0, zoff + i32::try_from(k).expect("k fits i32")))
-                .sum::<f64>()
-        } else {
-            0.0
-        };
-
-        let center = if is_decay(gnum) {
-            rr * chi + l + 1.0
-        } else {
-            n
-        };
-        let center_extra = match (axis, one_sided) {
-            (BoundaryAxis::Z, false) => S1_4[4] * zi,
-            (BoundaryAxis::Z, true) => S1_4[4] * zi + SO1_4[3] * ri,
-            (BoundaryAxis::R, false) => S1_4[4] * ri,
-            (BoundaryAxis::R, true) => S1_4[4] * ri + SO1_4[3] * zi,
-            (BoundaryAxis::Corner, _) => S1_4[4] * (ri + zi),
-        };
-
-        let put = |v: f64, vals: &mut [f64], cursor: &mut usize| {
-            vals[*cursor] = v;
-            *cursor += 1;
-        };
-        let ki = |k: usize| i32::try_from(k).expect("k fits i32");
-        match axis {
-            BoundaryAxis::Z => {
-                for k in 0..5 {
-                    if roff + ki(k) < 0 && rw[k] != 0.0 {
-                        put(rw[k] * ri * scale, vals, cursor);
-                    }
-                }
-                for k in 0..5 {
-                    let off = zoff + ki(k);
-                    if off < 0 {
-                        put(zw[k] * zi * scale, vals, cursor);
-                    } else if off == 0 {
-                        put((center + center_extra) * scale, vals, cursor);
-                    }
-                }
-                for k in 0..5 {
-                    if roff + ki(k) > 0 && rw[k] != 0.0 {
-                        put(rw[k] * ri * scale, vals, cursor);
-                    }
-                }
-            }
-            BoundaryAxis::R | BoundaryAxis::Corner => {
-                for k in 0..5 {
-                    if roff + ki(k) < 0 && rw[k] != 0.0 {
-                        put(rw[k] * ri * scale, vals, cursor);
-                    }
-                }
-                for k in 0..5 {
-                    let off = zoff + ki(k);
-                    if off < 0 && zw[k] != 0.0 {
-                        put(zw[k] * zi * scale, vals, cursor);
-                    } else if off == 0 {
-                        put((center + center_extra) * scale, vals, cursor);
-                    } else if zw[k] != 0.0 {
-                        put(zw[k] * zi * scale, vals, cursor);
-                    }
-                }
-            }
-        }
-        if is_decay(gnum) {
-            let f = ri * dr_psi + zi * dz_psi + (rr * chi + l + 1.0) * psi_at(0, 0);
-            put(
-                params.dw_dxi() * (rr * f + rr * psi_at(0, 0)) * (-w / chi) * scale,
-                vals,
-                cursor,
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::initial::{initial_guess, InitialGuess};
+    use rbs_core::mesh::Edge;
 
     fn smoke_params() -> ProblemParams {
         ProblemParams {
@@ -2430,24 +1545,15 @@ mod tests {
         }
     }
 
-    /// A test state as v1 fields, for the facade and the v1 reference.
-    /// Deleted with the facade in NR-23.
-    struct V1State {
-        /// The six fields in the v1 layout.
-        fields: FieldSet,
+    /// A uniform order-4 test grid with `n_cells` real cells per axis
+    /// and steps 0.25 (`n_cells = N + 2` for `N` interior points).
+    fn uniform_grid(n_cells: usize) -> Grid2d {
+        Grid2d::uniform(n_cells, n_cells, 0.25, 0.25, Order::Four).expect("an order-4 test grid")
     }
 
-    /// The smoke ansatz on the v1 `grid`: `initial_guess` builds it on
-    /// the equivalent v2 grid, and one copy carries it into a v1 field
-    /// set (the two layouts are identical, `field.rs` `layout_matches_v1`).
-    fn smoke_state(grid: &Grid2d) -> V1State {
-        let grid_v2 = uniform_grid_from_v1(grid).expect("an order-4 test grid");
-        let state = initial_guess(&grid_v2, &InitialGuess::l1_smoke());
-        let mut fields = FieldSet::zeros(grid);
-        fields
-            .as_mut_slice()
-            .copy_from_slice(state.fields.as_slice());
-        V1State { fields }
+    /// The fields of the smoke ansatz on `grid`.
+    fn smoke_fields(grid: &Grid2d) -> FieldSet {
+        initial_guess(grid, &InitialGuess::l1_smoke()).fields
     }
 
     /// The pattern walk must reproduce the C's `nnz_jacobian` counting
@@ -2455,9 +1561,10 @@ mod tests {
     /// row (`p_cs != p_sc`).
     #[test]
     fn pattern_counts_match_the_c_formula() {
-        for n in [4usize, 6, 8, 16, 31, 64] {
-            let grid = Grid2d::new(n + 4, n + 4, 2, 0.25, 0.25);
-            let pattern = JacobianPattern::build(&grid, &smoke_params());
+        // N = 6 is the smallest grid an order-4 axis accepts (8 cells).
+        for n in [6usize, 8, 16, 31, 64] {
+            let grid = uniform_grid(n + 2);
+            let pattern = JacobianPattern::new(&grid, &smoke_params()).expect("order-4 pattern");
             assert_eq!(
                 pattern.nnz(),
                 nnz_jacobian_4th(n, n),
@@ -2477,19 +1584,14 @@ mod tests {
     /// in-range, ascending columns).
     #[test]
     fn pattern_satisfies_the_csr_contract() {
-        let grid = Grid2d::new(10, 10, 2, 0.25, 0.25);
-        let pattern = JacobianPattern::build(&grid, &smoke_params());
+        let grid = uniform_grid(8);
+        let pattern = JacobianPattern::new(&grid, &smoke_params()).expect("order-4 pattern");
         let mut vals = vec![0.0; pattern.col_inds.len()];
-        let mut ws = Workspace::new(&grid);
-        let state = smoke_state(&grid);
-        assemble_jacobian_values(
-            &pattern,
-            &grid,
-            &state.fields,
-            &smoke_params(),
-            &mut ws,
-            &mut vals,
-        );
+        let mut assembler = Assembler::new(&grid).expect("order-4 assembler");
+        let fields = smoke_fields(&grid);
+        assembler
+            .jacobian_values_into(&pattern, &fields, &smoke_params(), &mut vals)
+            .expect("jacobian assembly");
         let csr = CsrMatrix {
             nrows: pattern.nrows,
             ncols: pattern.ncols,
@@ -2521,44 +1623,42 @@ mod tests {
     }
 
     fn check_jacobian_fd_at_rich_state(rich: bool) {
-        let grid = Grid2d::new(12, 12, 2, 0.25, 0.25);
+        let grid = uniform_grid(10);
         let params = smoke_params();
-        let mut state = smoke_state(&grid);
+        let mut fields = smoke_fields(&grid);
         if rich {
             // Smooth, parity-even offsets on every field: nonzero
-            // derivatives, nonzero cross terms.
-            let dim = grid.dim();
+            // derivatives, nonzero cross terms. The ghosts are mirrored
+            // by hand, axis first and then the equator, as the C does.
             let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
             let wr = std::f64::consts::FRAC_PI_4;
             let amps = [0.05, 0.03, 0.04, 0.06, 0.02, 0.01];
-            for (k, &amp) in amps.iter().enumerate() {
+            for (field, &amp) in Field::ALL.into_iter().zip(&amps) {
+                let values = &mut fields[field];
                 for i in g..nr {
-                    let r = grid.r(i);
+                    let r = grid.rho().coordinate()[i];
                     for j in g..nz {
-                        let z = grid.z(j);
-                        let idx = grid.idx(i, j);
+                        let z = grid.z().coordinate()[j];
                         let v = amp * (wr * r).cos() * (wr * z).cos();
-                        state.fields.set(k, idx, state.fields.at(k, idx) + v);
+                        values[grid.idx(i, j)] += v;
                     }
                 }
                 for i in 0..g {
                     for j in 0..nz {
-                        let m = grid.idx(2 * g - 1 - i, j);
-                        state.fields.set(k, grid.idx(i, j), state.fields.at(k, m));
+                        values[grid.idx(i, j)] = values[grid.idx(2 * g - 1 - i, j)];
                     }
                 }
                 for i in 0..nr {
                     for j in 0..g {
-                        let m = grid.idx(i, 2 * g - 1 - j);
-                        state.fields.set(k, grid.idx(i, j), state.fields.at(k, m));
+                        values[grid.idx(i, j)] = values[grid.idx(i, 2 * g - 1 - j)];
                     }
                 }
             }
-            let _ = dim;
         }
-        let mut ws = Workspace::new(&grid);
-        let mut f0 = assemble_residual(&grid, &state.fields, &params, &mut ws);
-        let jac = assemble_jacobian(&grid, &state.fields, &params, &mut ws);
+        let mut assembler = Assembler::new(&grid).expect("order-4 assembler");
+        let jac = assembler
+            .jacobian(&fields, &params)
+            .expect("jacobian assembly");
 
         // A smooth, parity-even perturbation: random per-field amplitudes
         // times low-frequency cosines.  Smoothness matters: the lambda
@@ -2583,9 +1683,9 @@ mod tests {
         for k in 0..GNUM {
             let amp = 1e-3 * next();
             for i in g..nr {
-                let r = grid.r(i);
+                let r = grid.rho().coordinate()[i];
                 for j in g..nz {
-                    let z = grid.z(j);
+                    let z = grid.z().coordinate()[j];
                     e[k * dim + grid.idx(i, j)] = amp * (wr * r).cos() * (wz * z).cos();
                 }
             }
@@ -2608,15 +1708,18 @@ mod tests {
         let jac_e = jac.matvec(&e);
         let neg_jac_e: Vec<f64> = jac_e.iter().map(|v| -v).collect();
         let eps = 1e-6;
-        let mut fields_plus = state.fields.clone();
-        let mut fields_minus = state.fields.clone();
+        let mut fields_plus = fields.clone();
+        let mut fields_minus = fields.clone();
         for idx in 0..GNUM * dim {
             fields_plus.as_mut_slice()[idx] += eps * e[idx];
             fields_minus.as_mut_slice()[idx] -= eps * e[idx];
         }
-        let ws = &mut Workspace::new(&grid);
-        let f_plus = assemble_residual(&grid, &fields_plus, &params, ws);
-        let f_minus = assemble_residual(&grid, &fields_minus, &params, ws);
+        let f_plus = assembler
+            .residual(&fields_plus, &params)
+            .expect("residual assembly");
+        let f_minus = assembler
+            .residual(&fields_minus, &params)
+            .expect("residual assembly");
 
         // Fields 0..=4: the assembled Jacobian must be the central
         // difference to FD noise.  The lambda rows carry the
@@ -2671,162 +1774,17 @@ mod tests {
             worst_lambda < lambda_tol,
             "lambda rows: worst relative deviation {worst_lambda}"
         );
-        let _ = &mut f0;
-    }
-
-    /// The entrywise-test state on `grid`: the smoke ansatz, plus
-    /// (when `rich`) smooth parity-even offsets on every field with
-    /// ghosts even-mirrored -- nonzero derivatives and cross terms,
-    /// on the manifold the v2 sweeps agree on (they never read input
-    /// ghosts).
-    fn entrywise_state(grid: &Grid2d, rich: bool) -> V1State {
-        let mut state = smoke_state(grid);
-        if rich {
-            let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
-            let wr = std::f64::consts::FRAC_PI_4;
-            let amps = [0.05, 0.03, 0.04, 0.06, 0.02, 0.01];
-            for (k, &amp) in amps.iter().enumerate() {
-                for i in g..nr {
-                    let r = grid.r(i);
-                    for j in g..nz {
-                        let z = grid.z(j);
-                        let idx = grid.idx(i, j);
-                        let v = amp * (wr * r).cos() * (wr * z).cos();
-                        state.fields.set(k, idx, state.fields.at(k, idx) + v);
-                    }
-                }
-                for i in 0..g {
-                    for j in 0..nz {
-                        let m = grid.idx(2 * g - 1 - i, j);
-                        state.fields.set(k, grid.idx(i, j), state.fields.at(k, m));
-                    }
-                }
-                for i in 0..nr {
-                    for j in 0..g {
-                        let m = grid.idx(i, 2 * g - 1 - j);
-                        state.fields.set(k, grid.idx(i, j), state.fields.at(k, m));
-                    }
-                }
-            }
-        }
-        state
-    }
-
-    /// The v2 residual (through the facade) agrees entrywise with the
-    /// verbatim v1 assembly: `|a - b| <= 1e-13 * max(1, |a|)` at the
-    /// fixedphi fixture size (totals 10) and at a rich totals-12 state
-    /// (the construction mirrored from
-    /// `check_jacobian_fd_at_rich_state`, ghosts even-mirrored -- the
-    /// v2 sweeps never read input ghosts, so agreement holds on
-    /// on-manifold states).
-    #[test]
-    fn residual_v2_matches_v1_entrywise() {
-        let params = smoke_params();
-        for totals in [10usize, 12] {
-            let grid = Grid2d::new(totals, totals, 2, 0.25, 0.25);
-            let state = entrywise_state(&grid, totals == 12);
-            let mut ws_reference = reference_v1::ReferenceWorkspace::new(&grid);
-            let reference = reference_v1::residual_reference_v1(
-                &grid,
-                &state.fields,
-                &params,
-                &mut ws_reference,
-            );
-            let mut ws = Workspace::new(&grid);
-            let actual = assemble_residual(&grid, &state.fields, &params, &mut ws);
-
-            assert_eq!(actual.len(), reference.len(), "totals {totals}");
-            let dim = grid.dim();
-            let nz = grid.nz_total();
-            let mut worst_ratio = 0.0f64;
-            let mut worst_at = 0usize;
-            for (idx, (&a, &b)) in reference.iter().zip(actual.iter()).enumerate() {
-                let ratio = (a - b).abs() / a.abs().max(1.0);
-                if ratio > worst_ratio {
-                    worst_ratio = ratio;
-                    worst_at = idx;
-                }
-            }
-            let (field, cell) = (worst_at / dim, worst_at % dim);
-            assert!(
-                worst_ratio <= 1e-13,
-                "totals {totals}: worst entrywise ratio {worst_ratio:.3e} at \
-                 field {field}, i={}, j={}",
-                cell / nz,
-                cell % nz
-            );
-        }
-    }
-
-    /// The generated SymPy-structural nonzero pattern of the physical-jet
-    /// Jacobian equals the hand-extracted `JAC_NZ` table (the table now
-    /// lives only in the test reference module).
-    #[test]
-    fn jacobian_structure_matches_jac_nz() {
-        use crate::generated::kernels::JACOBIAN_STRUCTURE;
-
-        assert_eq!(JACOBIAN_STRUCTURE, reference_v1::JAC_NZ);
-    }
-
-    /// The emit lists built generically from `Stencils` reproduce the
-    /// old table-driven emits exactly -- same `(g, di, dj)` sequence
-    /// for all 4 classes x 6 rows, weights within the 4-ULP tolerance
-    /// the v2 stencil tests use against the exact rationals. This
-    /// also re-verifies the order-4 centre-zero assumption behind the
-    /// `weight != 0.0` membership rule.
-    #[test]
-    fn stencil_emits_match_the_v1_tables() {
-        let first = Stencils::for_order(Derivative::First, Order::Four).unwrap();
-        let second = Stencils::for_order(Derivative::Second, Order::Four).unwrap();
-        let emits = StencilEmits::build(&first, &second);
-        let classes = [
-            StencilClass::Cc,
-            StencilClass::Cs,
-            StencilClass::Sc,
-            StencilClass::Ss,
-        ];
-        for class in classes {
-            for row in 0..GNUM {
-                let new = emits.get(class, row);
-                let old = reference_v1::old_emits(class, row);
-                assert_eq!(
-                    new.len(),
-                    old.len(),
-                    "class {class:?} row {row}: emit count differs"
-                );
-                for (n, o) in new.iter().zip(old.iter()) {
-                    assert_eq!(
-                        (n.g, n.dr_off, n.dz_off),
-                        (o.g, o.dr_off, o.dz_off),
-                        "class {class:?} row {row}: emit point differs"
-                    );
-                    let scale = o.w.iter().fold(0.0f64, |acc, w| acc.max(w.abs()));
-                    let tolerance = 4.0 * f64::EPSILON * scale;
-                    for k in 0..5 {
-                        assert!(
-                            (n.w[k] - o.w[k]).abs() <= tolerance,
-                            "class {class:?} row {row} point ({}, {}): weight {k} is {:e}, \
-                             table has {:e} (tolerance {tolerance:e})",
-                            n.dr_off,
-                            n.dz_off,
-                            n.w[k],
-                            o.w[k]
-                        );
-                    }
-                }
-            }
-        }
     }
 
     /// The beyond-ghost fold redirects only virtual indices `m < 0`
     /// (the brief's cases: ghost columns `m >= 0` pass through).
     #[test]
     fn column_index_only_redirects_virtual_indices() {
-        assert_eq!(column_index(-1, 3, ParityV2::Even), (6, 1.0));
-        assert_eq!(column_index(-1, 3, ParityV2::Odd), (6, -1.0));
-        assert_eq!(column_index(0, 2, ParityV2::Even), (0, 1.0));
-        assert_eq!(column_index(5, 2, ParityV2::Even), (5, 1.0));
-        assert_eq!(column_index(-1, 2, ParityV2::Even), (4, 1.0));
+        assert_eq!(column_index(-1, 3, Parity::Even), (6, 1.0));
+        assert_eq!(column_index(-1, 3, Parity::Odd), (6, -1.0));
+        assert_eq!(column_index(0, 2, Parity::Even), (0, 1.0));
+        assert_eq!(column_index(5, 2, Parity::Even), (5, 1.0));
+        assert_eq!(column_index(-1, 2, Parity::Even), (4, 1.0));
     }
 
     /// An order-6 stencil on an order-4 ghost width reaches the
@@ -2872,120 +1830,14 @@ mod tests {
         );
     }
 
-    /// The v2 Jacobian (through the facade) agrees entrywise with
-    /// the verbatim v1 assembly: `|a - b| <= 1e-13 *
-    /// max(1, max |a| over the row)` at the fixedphi fixture size
-    /// (totals 10) and at a rich totals-12 state, reporting the
-    /// worst plain (fields 0..4) and lambda rows separately. The
-    /// lambda rows stay C-like (analytic order-`p` chain), so this
-    /// must hold there too -- exactness is NR-24. Row-scaled
-    /// because some lambda entries are cancellations (owner
-    /// decision 2026-12-10).
-    #[test]
-    fn jacobian_v2_matches_v1_entrywise() {
-        let params = smoke_params();
-        for totals in [10usize, 12] {
-            let grid = Grid2d::new(totals, totals, 2, 0.25, 0.25);
-            let state = entrywise_state(&grid, totals == 12);
-            let pattern = JacobianPattern::build(&grid, &params);
-            let mut ws_reference = reference_v1::ReferenceWorkspace::new(&grid);
-            let reference = reference_v1::jacobian_reference_v1(
-                &pattern,
-                &grid,
-                &state.fields,
-                &params,
-                &mut ws_reference,
-            );
-            let mut ws = Workspace::new(&grid);
-            let mut actual = vec![0.0; pattern.nnz()];
-            assemble_jacobian_values(
-                &pattern,
-                &grid,
-                &state.fields,
-                &params,
-                &mut ws,
-                &mut actual,
-            );
-
-            assert_eq!(actual.len(), reference.len(), "totals {totals}");
-            let dim = grid.dim();
-            let nz = grid.nz_total();
-            let mut worst_plain = 0.0f64;
-            let mut worst_plain_at = 0usize;
-            let mut worst_lambda = 0.0f64;
-            let mut worst_lambda_at = 0usize;
-            for row in 0..pattern.nrows {
-                let span = pattern.row_ptrs[row]..pattern.row_ptrs[row + 1];
-                let row_scale = reference[span.clone()]
-                    .iter()
-                    .fold(1.0_f64, |m, v| m.max(v.abs()));
-                let field = row / dim;
-                for pos in span {
-                    let ratio = (reference[pos] - actual[pos]).abs() / row_scale;
-                    if field == 5 {
-                        if ratio > worst_lambda {
-                            worst_lambda = ratio;
-                            worst_lambda_at = pos;
-                        }
-                    } else if ratio > worst_plain {
-                        worst_plain = ratio;
-                        worst_plain_at = pos;
-                    }
-                }
-            }
-            let describe = |pos: usize| {
-                let row = (0..pattern.nrows)
-                    .find(|&r| pattern.row_ptrs[r] <= pos && pos < pattern.row_ptrs[r + 1])
-                    .unwrap_or(0);
-                let cell = row % dim;
-                format!(
-                    "row {row} (field {}, i={}, j={}, entry {pos})",
-                    row / dim,
-                    cell / nz,
-                    cell % nz
-                )
-            };
-            assert!(
-                worst_plain <= 1e-13,
-                "totals {totals}: worst plain ratio {worst_plain:.3e} at {}",
-                describe(worst_plain_at)
-            );
-            assert!(
-                worst_lambda <= 1e-13,
-                "totals {totals}: worst lambda ratio {worst_lambda:.3e} at {}",
-                describe(worst_lambda_at)
-            );
-        }
-    }
-
-    /// The v2-native Jacobian agrees bitwise with the facade Jacobian.
-    #[test]
-    fn v2_jacobian_matches_the_facade() {
-        let grid = Grid2d::new(12, 12, 2, 0.25, 0.25);
-        let params = smoke_params();
-        let state = entrywise_state(&grid, true);
-        let grid_v2 = uniform_grid_from_v1(&grid).unwrap();
-        let mut fields_v2 = FieldSetV2::zeros(&grid_v2);
-        fields_v2
-            .as_mut_slice()
-            .copy_from_slice(state.fields.as_slice());
-        let mut assembler = Assembler::new(&grid_v2).unwrap();
-        let v2 = assembler.jacobian(&fields_v2, &params).unwrap();
-        let mut ws = Workspace::new(&grid);
-        let facade_jac = assemble_jacobian(&grid, &state.fields, &params, &mut ws);
-        assert_eq!(v2.row_ptrs, facade_jac.row_ptrs);
-        assert_eq!(v2.col_inds, facade_jac.col_inds);
-        assert_eq!(v2.vals, facade_jac.vals);
-    }
-
-    /// The v2 Jacobian API returns its errors instead of panicking.
+    /// The Jacobian API returns its errors instead of panicking.
     #[test]
     fn jacobian_errors_are_returned() {
         let params = smoke_params();
-        let grid_v2_12 = uniform_grid_from_v1(&Grid2d::new(12, 12, 2, 0.25, 0.25)).unwrap();
-        let mut assembler_12 = Assembler::new(&grid_v2_12).unwrap();
-        let pattern_12 = JacobianPattern::new(&grid_v2_12, &params).unwrap();
-        let fields_12 = FieldSetV2::zeros(&grid_v2_12);
+        let grid_12 = uniform_grid(10);
+        let mut assembler_12 = Assembler::new(&grid_12).unwrap();
+        let pattern_12 = JacobianPattern::new(&grid_12, &params).unwrap();
+        let fields_12 = FieldSet::zeros(&grid_12);
         // (a) A values slice one shorter than the pattern's nnz.
         let mut short = vec![0.0; pattern_12.nnz() - 1];
         assert!(matches!(
@@ -2993,9 +1845,9 @@ mod tests {
             Err(AssemblyError::Length { .. })
         ));
         // (b) A pattern built for totals 12 with an assembler for totals 14.
-        let grid_v2_14 = uniform_grid_from_v1(&Grid2d::new(14, 14, 2, 0.25, 0.25)).unwrap();
-        let mut assembler_14 = Assembler::new(&grid_v2_14).unwrap();
-        let fields_14 = FieldSetV2::zeros(&grid_v2_14);
+        let grid_14 = uniform_grid(12);
+        let mut assembler_14 = Assembler::new(&grid_14).unwrap();
+        let fields_14 = FieldSet::zeros(&grid_14);
         let mut vals = vec![0.0; pattern_12.nnz()];
         assert!(matches!(
             assembler_14.jacobian_values_into(&pattern_12, &fields_14, &params, &mut vals),
@@ -3007,7 +1859,7 @@ mod tests {
             ..smoke_params()
         };
         assert!(matches!(
-            JacobianPattern::new(&grid_v2_12, &bad_params),
+            JacobianPattern::new(&grid_12, &bad_params),
             Err(AssemblyError::FixedPhiOutsideInterior { .. })
         ));
         // (d) An order-6 grid.
@@ -3027,7 +1879,7 @@ mod tests {
             Order::Six,
         )
         .unwrap();
-        let grid_6 = Grid2dV2::new(rho_6, z_6, Order::Six).unwrap();
+        let grid_6 = Grid2d::new(rho_6, z_6, Order::Six).unwrap();
         assert!(matches!(
             JacobianPattern::new(&grid_6, &params),
             Err(AssemblyError::UnsupportedOrder(_))
@@ -3050,7 +1902,7 @@ mod tests {
         };
         let rho = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
         let z = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
-        let grid = Grid2dV2::new(rho, z, Order::Four).unwrap();
+        let grid = Grid2d::new(rho, z, Order::Four).unwrap();
         let params = smoke_params();
         let ghost = grid.ghost();
         let (nr, nz) = (grid.nr_total(), grid.nz_total());
@@ -3059,7 +1911,7 @@ mod tests {
         let wz = std::f64::consts::FRAC_PI_4;
         // A smooth, parity-even state with ghosts filled.
         let amps = [0.05, 0.03, 0.04, 0.06, 0.02, 0.01];
-        let mut fields = FieldSetV2::zeros(&grid);
+        let mut fields = FieldSet::zeros(&grid);
         for (k, &amp) in amps.iter().enumerate() {
             let field = Field::ALL[k];
             for i in ghost..nr {
@@ -3079,7 +1931,7 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 11) as f64 / (1u64 << 53) as f64
         };
-        let mut e_fields = FieldSetV2::zeros(&grid);
+        let mut e_fields = FieldSet::zeros(&grid);
         for k in 0..GNUM {
             let amp_e = 1e-3 * next();
             let field = Field::ALL[k];

@@ -4,7 +4,7 @@
 
 | Backend | Use |
 |---|---|
-| `BlockFieldKrylov` | **Production.** Each field's diagonal block is row-equilibrated and factored with faer (sparse LU, or LDLT when the block is symmetric). The blocks precondition a restarted FGMRES. `solve_stale` reuses old factors. `Preconditioner` selects block Jacobi, bordered block Jacobi or block Gauss–Seidel. For fixed-φ solves use `BorderedBlockJacobi`: the ψ block is singular at every converged state, and only the bordered variant handles that (`../docs/notes/bordered-omega-system.md`). |
+| `BlockFieldKrylov` | **Production.** Each field's diagonal block is row-equilibrated and factored with faer (sparse LU, or LDLT when the block is symmetric). The blocks precondition a restarted FGMRES. `solve_stale` reuses old factors. `Preconditioner` selects block Jacobi, bordered block Jacobi or block Gauss–Seidel. The default is `BorderedBlockJacobi`: the ψ block is singular at every converged state, and only the bordered variant handles that in fixed-φ solves (`../../docs/notes/bordered-omega-system.md`). |
 | `FaerSparseLu` | Full sparse LU. A cross-check for parity tests at N ≤ 128. Never a scaling path. |
 | `MgKrylov` | Placeholder. Multigrid is parked (ADR 0002). |
 

@@ -3,14 +3,14 @@
 //! # Named fields instead of numbers
 //!
 //! The solver has six unknowns, `u1 … u6 = log α, β, log h, log a, ψ, λ`.
-//! v1 indexes them by a bare `usize`, so `fields.field(2)` means `log h`
-//! only by convention. Here they are a [`Field`] enum, and a [`FieldSet`]
-//! is indexed by it: `fields[Field::LogH]`.
+//! The C indexes them by a bare number, so field 2 means `log h` only by
+//! convention. Here they are a [`Field`] enum, and a [`FieldSet`] is
+//! indexed by it: `fields[Field::LogH]`.
 //!
 //! # One flat buffer
 //!
 //! The storage is still one contiguous `Vec<f64>`, field-major: field `k`
-//! occupies `[k·dim, (k+1)·dim)`, byte for byte the v1 and C layout. Newton
+//! occupies `[k·dim, (k+1)·dim)`, byte for byte the C layout. Newton
 //! and the linear algebra need the unknowns as one flat vector, so
 //! [`FieldSet::as_slice`] hands it out without copying.
 //!
@@ -43,7 +43,7 @@ pub enum FieldError {
     Grid(#[from] GridError),
 }
 
-/// One of the six unknown fields, in the v1 and C order `u1 … u6`.
+/// One of the six unknown fields, in the C order `u1 … u6`.
 ///
 /// # Parities
 ///
@@ -290,8 +290,6 @@ impl IndexMut<Field> for FieldSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fields;
-    use crate::grid;
     use crate::mesh::{Axis, Edge, Map};
     use crate::stencil::Order;
 
@@ -335,26 +333,24 @@ mod tests {
         values.iter().map(|v| v.to_bits()).collect()
     }
 
+    /// The flat buffer is field-major, the C layout `u[k·dim + idx]`.
     #[test]
-    fn layout_matches_v1() {
-        let v2_grid = grid(10, 8);
-        let v1_grid = grid::Grid2d::new(12, 10, 2, 0.1, 0.1);
-        assert_eq!(v2_grid.dim(), v1_grid.dim());
-        let mut v2 = FieldSet::zeros(&v2_grid);
-        let mut v1 = fields::FieldSet::zeros(&v1_grid);
+    fn layout_is_field_major() {
+        let grid = grid(10, 8);
+        let dim = grid.dim();
+        assert_eq!(dim, 12 * 10);
+        let mut fields = FieldSet::zeros(&grid);
         let value = |k: usize, p: usize| (100 * k + p) as f64 + 0.25;
         for field in Field::ALL {
-            let k = field.index();
-            for (p, v) in v2[field].iter_mut().enumerate() {
-                *v = value(k, p);
-            }
-            for (p, v) in v1.field_mut(k).iter_mut().enumerate() {
-                *v = value(k, p);
+            for (p, v) in fields[field].iter_mut().enumerate() {
+                *v = value(field.index(), p);
             }
         }
-        assert_eq!(bits(v2.as_slice()), bits(v1.as_slice()));
-        assert_eq!(v2.dim(), v1.dim());
-        assert_eq!(bits(&v2[Field::Psi]), bits(v1.field(4)));
+        let expected: Vec<f64> = (0..Field::COUNT * dim)
+            .map(|flat| value(flat / dim, flat % dim))
+            .collect();
+        assert_eq!(bits(fields.as_slice()), bits(&expected));
+        assert_eq!(fields.dim(), dim);
     }
 
     #[test]

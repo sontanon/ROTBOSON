@@ -141,7 +141,7 @@ The proposed rule from `docs/specs/A0.5-near-fold-spike.md`, applied to the bord
 ## 6. Open points
 
 - **Fixed-ω mode.** There the constraint row is e_wᵀ, so the bordered ψ block is [A_ψψ b_ψ; 0 1], which is singular again. Fixed-ω solves therefore need ψ deflation, such as a rank-one correction along the current ψ, or a pin that is not used as an unknown. Fold work never uses fixed-ω, so this is left for A1.
-- **The default.** `Preconditioner::BlockJacobi` is still the default in `rbs-linalg`. A1 should make `BorderedBlockJacobi` the default for fixed-φ solves.
+- **The default.** `BorderedBlockJacobi` is the default in `rbs-linalg` since NR-23 (before that it was `BlockJacobi`).
 - **The 6.406e-5 floor eigenvalue** (§2) is unexplained. It is harmless here, but worth understanding before A5 changes the grid and the stencils.
 
 ## References
