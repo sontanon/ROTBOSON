@@ -2,8 +2,8 @@
 //!
 //! The fixture (`tests/fixtures/kernel_parity.txt`) is produced by
 //! `tools/generate_rust_kernels.py`: seeded random field states plus
-//! `SymPy`-evaluated reference values for the interior residual, the
-//! subtype Jacobian, and the boundary rows.  Plain `cargo test` runs this
+//! `SymPy`-evaluated reference values for the physical-jet residual and
+//! Jacobian, and for the boundary rows.  Plain `cargo test` runs this
 //! without any Python present, so numeric parity holds everywhere the
 //! workspace builds.
 //!
@@ -12,8 +12,8 @@
 //! to the fixture tolerance (a few ULP, not bit-exactness).
 
 use crate::generated::kernels::{
-    jacobian_subtypes, residual_boundary, residual_interior, BoundaryPoint, JacobianPoint,
-    ResidualPoint, GNUM, JAC_COLS,
+    jacobian_physical, residual_boundary, residual_physical, BoundaryPoint, JetPoint, GNUM,
+    JAC_COLS, JET_COMPONENTS,
 };
 
 /// One parsed fixture line: `key value...`.
@@ -75,104 +75,6 @@ fn arr6(line: &Line) -> [f64; 6] {
 }
 
 #[test]
-fn residual_matches_sympy_references() {
-    let (tol, lines) = load_fixture();
-    let mut idx = 0;
-    while lines[idx].key != "residual" {
-        idx += 1;
-    }
-    let count = count_of(&lines[idx]);
-    idx += 1;
-    let mut worst = 0.0_f64;
-    for _ in 0..count {
-        let u = arr6(&lines[idx]);
-        let dr_u = arr6(&lines[idx + 1]);
-        let dz_u = arr6(&lines[idx + 2]);
-        let drr_u = arr6(&lines[idx + 3]);
-        let dzz_u = arr6(&lines[idx + 4]);
-        let dr_aux: Vec<f64> = lines[idx + 5].values.clone();
-        let base = idx + 6;
-        let scal = |i: usize| lines[base + i].values[0];
-        let expect: Vec<f64> = lines[base + 9].values.clone();
-        idx += 16;
-        let p = ResidualPoint {
-            u,
-            dr_u,
-            dz_u,
-            drr_u,
-            dzz_u,
-            dr_aux: [dr_aux[0], dr_aux[1]],
-            dr: scal(0),
-            dz: scal(1),
-            r: scal(2),
-            l: scal(3),
-            m: scal(4),
-            w: scal(5),
-            q1: scal(6),
-            q2: scal(7),
-            rescale: scal(8),
-        };
-        let got = residual_interior(&p);
-        let dev = worst_deviation(&got, &expect);
-        worst = worst.max(dev);
-        assert!(
-            dev <= tol,
-            "residual deviation {dev:.3e} > {tol:.0e} at state:\n{p:#?}"
-        );
-    }
-    println!("kernel_parity residual: worst normalized deviation {worst:.3e}");
-}
-
-#[test]
-fn jacobian_matches_sympy_references() {
-    let (tol, lines) = load_fixture();
-    let mut idx = 0;
-    while lines[idx].key != "jacobian" {
-        idx += 1;
-    }
-    let count = count_of(&lines[idx]);
-    idx += 1;
-    let mut worst = 0.0_f64;
-    for _ in 0..count {
-        let u = arr6(&lines[idx]);
-        let d_ru = arr6(&lines[idx + 1]);
-        let d_zu = arr6(&lines[idx + 2]);
-        let d_rru = arr6(&lines[idx + 3]);
-        let d_zzu = arr6(&lines[idx + 4]);
-        let base = idx + 5;
-        let scal = |i: usize| lines[base + i].values[0];
-        let expect: Vec<f64> = lines[base + 9].values.clone();
-        idx += 15;
-        let p = JacobianPoint {
-            u,
-            d_ru,
-            d_zu,
-            d_rru,
-            d_zzu,
-            ri: scal(0),
-            dr: scal(1),
-            dz: scal(2),
-            l: scal(3),
-            m: scal(4),
-            w: scal(5),
-            dw_dxi: scal(6),
-            q1: scal(7),
-            q2: scal(8),
-        };
-        let got = jacobian_subtypes(&p);
-        let flat: Vec<f64> = got.iter().flat_map(|row| row.iter().copied()).collect();
-        assert_eq!(flat.len(), GNUM * JAC_COLS);
-        let dev = worst_deviation(&flat, &expect);
-        worst = worst.max(dev);
-        assert!(
-            dev <= tol,
-            "jacobian deviation {dev:.3e} > {tol:.0e} at state:\n{p:#?}"
-        );
-    }
-    println!("kernel_parity jacobian: worst normalized deviation {worst:.3e}");
-}
-
-#[test]
 fn boundary_matches_sympy_references() {
     let (tol, lines) = load_fixture();
     let mut idx = 0;
@@ -217,58 +119,58 @@ fn boundary_matches_sympy_references() {
 #[test]
 fn flat_state_residuals_vanish() {
     // All fields, derivatives, and auxiliaries zero: every bracket
-    // collapses (phi = 0, a2_r = 1) and the rows are exactly zero.
-    let p = ResidualPoint {
+    // collapses (phi = 0, a2_r = 1) and the brackets are exactly zero.
+    let p = JetPoint {
         u: [0.0; 6],
-        dr_u: [0.0; 6],
-        dz_u: [0.0; 6],
-        drr_u: [0.0; 6],
-        dzz_u: [0.0; 6],
-        dr_aux: [0.0; 2],
-        dr: 0.125,
-        dz: 0.125,
-        r: 1.0,
+        d_rho: [0.0; 6],
+        d_z: [0.0; 6],
+        d_rho_rho: [0.0; 6],
+        d_zz: [0.0; 6],
+        rho: 1.0,
         l: 1.0,
         m: 1.0,
         w: 0.5,
         q1: 1.0,
         q2: 1.0,
-        rescale: -1.0,
     };
-    assert_eq!(residual_interior(&p), [0.0; 6]);
+    assert_eq!(residual_physical(&p, [0.0; 2]), [0.0; 6]);
 }
 
 #[test]
-fn jacobian_laplacian_coefficients_match_the_discretization() {
+fn jacobian_laplacian_coefficients_are_one() {
     // Structural cross-check against the equations: row 0 (the alpha /
-    // lapse equation) contains dr^2*Drr(u1) + dz^2*Dzz(u1), so after the
-    // step folding its own-field subtype columns are exactly dzodr (col
-    // 3) and drodz (col 4) at any state -- the CSR scatter's leading
-    // diagonal block in csr_vars.c.
-    let p = JacobianPoint {
+    // lapse equation) contains Drr(u1) + Dzz(u1) with unit coefficients,
+    // so its own-field d_rho_rho (col 3) and d_zz (col 4) columns are
+    // exactly 1 at any state. The assembly multiplies them by the cell
+    // area over h^2, which gives the C's dz/dr and dr/dz on a uniform
+    // grid (the leading diagonal block in csr_vars.c).
+    let p = JetPoint {
         u: [0.3, -0.2, 0.1, 0.05, 0.4, -0.3],
-        d_ru: [0.2, -0.1, 0.3, 0.0, -0.4, 0.1],
-        d_zu: [0.1, 0.2, -0.3, 0.4, 0.0, -0.2],
-        d_rru: [0.5, 0.0, -0.2, 0.1, 0.3, -0.1],
-        d_zzu: [-0.2, 0.4, 0.0, 0.3, -0.5, 0.2],
-        ri: 12.5,
-        dr: 0.125,
-        dz: 0.0625,
+        d_rho: [1.6, -0.8, 2.4, 0.0, -3.2, 0.8],
+        d_z: [1.6, 3.2, -4.8, 6.4, 0.0, -3.2],
+        d_rho_rho: [32.0, 0.0, -12.8, 6.4, 19.2, -6.4],
+        d_zz: [-51.2, 102.4, 0.0, 76.8, -128.0, 51.2],
+        rho: 1.5625,
         l: 2.0,
         m: 1.0,
         w: 0.8,
-        dw_dxi: 0.2,
         q1: 1.0,
         q2: 1.0,
     };
-    let j = jacobian_subtypes(&p);
-    let dzodr = p.dz / p.dr;
-    let drodz = p.dr / p.dz;
-    assert!((j[0][3] - dzodr).abs() < 1e-14, "dRR column: {}", j[0][3]);
-    assert!((j[0][4] - drodz).abs() < 1e-14, "dZZ column: {}", j[0][4]);
+    let j = jacobian_physical(&p);
+    assert_eq!(
+        j[0][3].to_bits(),
+        1.0_f64.to_bits(),
+        "d_rho_rho column: {}",
+        j[0][3]
+    );
+    assert_eq!(
+        j[0][4].to_bits(),
+        1.0_f64.to_bits(),
+        "d_zz column: {}",
+        j[0][4]
+    );
 }
-
-use crate::generated::kernels::{jacobian_physical, residual_physical, JetPoint, JET_COMPONENTS};
 
 #[test]
 fn residual_physical_matches_sympy_references() {
@@ -359,154 +261,6 @@ fn jacobian_physical_matches_sympy_references() {
         );
     }
     println!("kernel_parity jacobian_physical: worst normalized deviation {worst:.3e}");
-}
-
-#[test]
-fn physical_jacobian_divides_by_subtype_steps_to_the_old_jacobian() {
-    // Corrected step-scale identity: with subtypes `s_k = h_k * p_k` and
-    // `h = [1, dr, dz, dr*dr, dz*dz]`, the old step-scaled kernel is
-    // `old = dr*dz * Jp / h_k` (it divides by `h_k`); the omega column
-    // additionally carries `dw/dxi`.
-    let (_tol, lines) = load_fixture();
-    let mut idx = 0;
-    while lines[idx].key != "jacobian" {
-        idx += 1;
-    }
-    let count = count_of(&lines[idx]);
-    idx += 1;
-    let mut worst = 0.0_f64;
-    for _ in 0..count {
-        let u = arr6(&lines[idx]);
-        let d_ru = arr6(&lines[idx + 1]);
-        let d_zu = arr6(&lines[idx + 2]);
-        let d_rru = arr6(&lines[idx + 3]);
-        let d_zzu = arr6(&lines[idx + 4]);
-        let base = idx + 5;
-        let scal = |i: usize| lines[base + i].values[0];
-        idx += 15;
-        let old_point = JacobianPoint {
-            u,
-            d_ru,
-            d_zu,
-            d_rru,
-            d_zzu,
-            ri: scal(0),
-            dr: scal(1),
-            dz: scal(2),
-            l: scal(3),
-            m: scal(4),
-            w: scal(5),
-            dw_dxi: scal(6),
-            q1: scal(7),
-            q2: scal(8),
-        };
-        let phys_point = JetPoint {
-            u,
-            d_rho: std::array::from_fn(|i| d_ru[i] / old_point.dr),
-            d_z: std::array::from_fn(|i| d_zu[i] / old_point.dz),
-            d_rho_rho: std::array::from_fn(|i| d_rru[i] / (old_point.dr * old_point.dr)),
-            d_zz: std::array::from_fn(|i| d_zzu[i] / (old_point.dz * old_point.dz)),
-            rho: old_point.ri * old_point.dr,
-            l: old_point.l,
-            m: old_point.m,
-            w: old_point.w,
-            q1: old_point.q1,
-            q2: old_point.q2,
-        };
-        let phys = jacobian_physical(&phys_point);
-        let steps = [
-            1.0,
-            old_point.dr,
-            old_point.dz,
-            old_point.dr * old_point.dr,
-            old_point.dz * old_point.dz,
-        ];
-        let mut scaled: Vec<f64> = Vec::with_capacity(GNUM * JAC_COLS);
-        for row in &phys {
-            for (col, value) in row.iter().enumerate() {
-                if col < GNUM * 5 {
-                    scaled.push((old_point.dr * old_point.dz) * value / steps[col % 5]);
-                } else {
-                    scaled.push(old_point.dw_dxi * (old_point.dr * old_point.dz * value));
-                }
-            }
-        }
-        let old = jacobian_subtypes(&old_point);
-        let old_flat: Vec<f64> = old.iter().flat_map(|row| row.iter().copied()).collect();
-        let dev = worst_deviation(&scaled, &old_flat);
-        worst = worst.max(dev);
-        assert!(
-            dev <= 1e-12,
-            "step-scale identity deviation {dev:.3e} > 1e-12 at state:\n{old_point:#?}"
-        );
-    }
-    println!("kernel_parity step-scale identity: worst normalized deviation {worst:.3e}");
-}
-
-#[test]
-fn physical_residual_times_dr_dz_equals_the_old_residual() {
-    let (_tol, lines) = load_fixture();
-    let mut idx = 0;
-    while lines[idx].key != "residual" {
-        idx += 1;
-    }
-    let count = count_of(&lines[idx]);
-    idx += 1;
-    let mut worst = 0.0_f64;
-    for _ in 0..count {
-        let u = arr6(&lines[idx]);
-        let dr_u = arr6(&lines[idx + 1]);
-        let dz_u = arr6(&lines[idx + 2]);
-        let drr_u = arr6(&lines[idx + 3]);
-        let dzz_u = arr6(&lines[idx + 4]);
-        let dr_aux: Vec<f64> = lines[idx + 5].values.clone();
-        let base = idx + 6;
-        let scal = |i: usize| lines[base + i].values[0];
-        idx += 16;
-        let old_point = ResidualPoint {
-            u,
-            dr_u,
-            dz_u,
-            drr_u,
-            dzz_u,
-            dr_aux: [dr_aux[0], dr_aux[1]],
-            dr: scal(0),
-            dz: scal(1),
-            r: scal(2),
-            l: scal(3),
-            m: scal(4),
-            w: scal(5),
-            q1: scal(6),
-            q2: scal(7),
-            rescale: scal(8),
-        };
-        let phys_point = JetPoint {
-            u,
-            d_rho: dr_u,
-            d_z: dz_u,
-            d_rho_rho: drr_u,
-            d_zz: dzz_u,
-            rho: old_point.r,
-            l: old_point.l,
-            m: old_point.m,
-            w: old_point.w,
-            q1: old_point.q1,
-            q2: old_point.q2,
-        };
-        let brackets = residual_physical(&phys_point, old_point.dr_aux);
-        let scaled: Vec<f64> = brackets
-            .iter()
-            .map(|value| old_point.rescale * (old_point.dr * old_point.dz * value))
-            .collect();
-        let old = residual_interior(&old_point);
-        let dev = worst_deviation(&scaled, &old);
-        worst = worst.max(dev);
-        assert!(
-            dev <= 1e-12,
-            "residual step-scale identity deviation {dev:.3e} > 1e-12 at state:\n{old_point:#?}"
-        );
-    }
-    println!("kernel_parity residual identity: worst normalized deviation {worst:.3e}");
 }
 
 #[test]
