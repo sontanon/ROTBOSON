@@ -128,6 +128,14 @@ pub enum AssemblyError {
     /// The Jacobian's boundary rows support uniform axes only (mapped boundary rows are A5/D11).
     #[error("jacobian boundary rows support uniform axes only")]
     NonUniformBoundary,
+    /// The pattern was built for another grid.
+    #[error("jacobian pattern was built for grid {pattern:?}, assembler has grid {grid:?}")]
+    PatternMismatch {
+        /// `(nr_total, nz_total, ghost)` the pattern was built for.
+        pattern: (usize, usize, usize),
+        /// `(nr_total, nz_total, ghost)` of the assembler's grid.
+        grid: (usize, usize, usize),
+    },
     /// A flat buffer has the wrong length.
     #[error("{what}: expected {expected} values, got {actual}")]
     Length {
@@ -191,6 +199,36 @@ impl Assembler {
     #[must_use]
     pub fn grid(&self) -> &Grid2dV2 {
         &self.grid
+    }
+
+    /// Gather the jets at flat index `idx` (row `i`) into a
+    /// [`JetPoint`] for the physical kernels.
+    fn jet_point(&self, idx: usize, i: usize, params: &ProblemParams, w: f64) -> JetPoint {
+        let mut u = [0.0; GNUM];
+        let mut d_rho = [0.0; GNUM];
+        let mut d_z = [0.0; GNUM];
+        let mut d_rho_rho = [0.0; GNUM];
+        let mut d_zz = [0.0; GNUM];
+        for (k, field) in Field::ALL.into_iter().enumerate() {
+            u[k] = self.jets[(field, JetComponent::Value)][idx];
+            d_rho[k] = self.jets[(field, JetComponent::DRho)][idx];
+            d_z[k] = self.jets[(field, JetComponent::DZ)][idx];
+            d_rho_rho[k] = self.jets[(field, JetComponent::DRhoRho)][idx];
+            d_zz[k] = self.jets[(field, JetComponent::DZZ)][idx];
+        }
+        JetPoint {
+            u,
+            d_rho,
+            d_z,
+            d_rho_rho,
+            d_zz,
+            rho: self.grid.rho().coordinate()[i],
+            l: params.l as f64,
+            m: params.m,
+            w,
+            q1: params.q1,
+            q2: params.q2,
+        }
     }
 
     /// Assemble the residual of `fields` into `f` (field-major, length
@@ -283,39 +321,13 @@ impl Assembler {
         }
 
         let w = params.omega();
-        let l = params.l as f64;
 
         // Interior rows: every non-ghost point short of the outer
         // boundary (the ss/cs/sc positions included, like the C sweep).
         for i in g..nr - 1 {
-            let rho = self.grid.rho().coordinate()[i];
             for j in g..nz - 1 {
                 let idx = self.grid.idx(i, j);
-                let mut u = [0.0; GNUM];
-                let mut d_rho = [0.0; GNUM];
-                let mut d_z = [0.0; GNUM];
-                let mut d_rho_rho = [0.0; GNUM];
-                let mut d_zz = [0.0; GNUM];
-                for (k, field) in Field::ALL.into_iter().enumerate() {
-                    u[k] = self.jets[(field, JetComponent::Value)][idx];
-                    d_rho[k] = self.jets[(field, JetComponent::DRho)][idx];
-                    d_z[k] = self.jets[(field, JetComponent::DZ)][idx];
-                    d_rho_rho[k] = self.jets[(field, JetComponent::DRhoRho)][idx];
-                    d_zz[k] = self.jets[(field, JetComponent::DZZ)][idx];
-                }
-                let point = JetPoint {
-                    u,
-                    d_rho,
-                    d_z,
-                    d_rho_rho,
-                    d_zz,
-                    rho,
-                    l,
-                    m: params.m,
-                    w,
-                    q1: params.q1,
-                    q2: params.q2,
-                };
+                let point = self.jet_point(idx, i, params, w);
                 let aux = [self.aux_d_rho[idx], self.aux_d_rho[dim + idx]];
                 let rows = residual_physical(&point, aux);
                 let cell_area = self.grid.cell_area(i, j);
@@ -372,7 +384,9 @@ impl Assembler {
     /// # Errors
     ///
     /// [`AssemblyError::Length`] if `vals` does not have the pattern's
-    /// nnz length or the pattern was built for a different grid,
+    /// nnz length,
+    /// [`AssemblyError::PatternMismatch`] if the pattern was built
+    /// for a different grid,
     /// [`AssemblyError::NonUniformBoundary`] on a non-uniform (mapped)
     /// grid, whose boundary rows are not yet supported, and the errors
     /// of the derivative sweep otherwise, and
@@ -414,10 +428,13 @@ impl Assembler {
             || pattern.nz_total != self.grid.nz_total()
             || pattern.ghost != self.grid.ghost()
         {
-            return Err(AssemblyError::Length {
-                what: "jacobian pattern",
-                expected: self.grid.dim(),
-                actual: pattern.nr_total * pattern.nz_total,
+            return Err(AssemblyError::PatternMismatch {
+                pattern: (pattern.nr_total, pattern.nz_total, pattern.ghost),
+                grid: (
+                    self.grid.nr_total(),
+                    self.grid.nz_total(),
+                    self.grid.ghost(),
+                ),
             });
         }
         self.derivatives.jets_into(fields, &mut self.jets)?;
@@ -430,143 +447,48 @@ impl Assembler {
 
         let dim = self.grid.dim();
         let nz = self.grid.nz_total();
-        let ghost = self.grid.ghost();
-        let h_rho = self.grid.rho().step();
-        let h_z = self.grid.z().step();
-        let w = params.omega();
-        let l = params.l as f64;
-        let dw_dxi = params.dw_dxi();
         let mut cursor = 0usize;
         for plan in &pattern.plan {
             let row = plan.row;
             let (gnum, idx) = (row / dim, row % dim);
             let (i, j) = (idx / nz, idx % nz);
+            // The boundary rows' shared shape: axis, one-sided flag,
+            // Robin power (the three boundary arms differ only in these).
+            let boundary = match plan.kind {
+                RowKind::ZBoundary { n, one_sided } => Some((BoundaryAxis::Z, one_sided, n)),
+                RowKind::RBoundary { n, one_sided } => Some((BoundaryAxis::R, one_sided, n)),
+                RowKind::CornerBoundary { n } => Some((BoundaryAxis::Corner, false, n)),
+                _ => None,
+            };
             match plan.kind {
-                RowKind::Sym { .. } => {
+                RowKind::Sym { sign, .. } => {
                     // All fields are even: u(i, j) - u(mirror) = 0.
                     vals[cursor] = 1.0;
-                    vals[cursor + 1] = -1.0;
+                    vals[cursor + 1] = -sign;
                     cursor += 2;
                 }
                 RowKind::Stencil { class } => {
-                    let mut u = [0.0; GNUM];
-                    let mut d_rho = [0.0; GNUM];
-                    let mut d_z = [0.0; GNUM];
-                    let mut d_rho_rho = [0.0; GNUM];
-                    let mut d_zz = [0.0; GNUM];
-                    for (k, field) in Field::ALL.into_iter().enumerate() {
-                        u[k] = self.jets[(field, JetComponent::Value)][idx];
-                        d_rho[k] = self.jets[(field, JetComponent::DRho)][idx];
-                        d_z[k] = self.jets[(field, JetComponent::DZ)][idx];
-                        d_rho_rho[k] = self.jets[(field, JetComponent::DRhoRho)][idx];
-                        d_zz[k] = self.jets[(field, JetComponent::DZZ)][idx];
-                    }
-                    let point = JetPoint {
-                        u,
-                        d_rho,
-                        d_z,
-                        d_rho_rho,
-                        d_zz,
-                        rho: self.grid.rho().coordinate()[i],
-                        l,
-                        m: params.m,
-                        w,
-                        q1: params.q1,
-                        q2: params.q2,
-                    };
-                    let jac = jacobian_physical(&point);
-                    // Per source field, the scaled partials `D_k`: the
-                    // transpose of `u_rho = iota * h^-1 * sum w1 u` and
-                    // `u_rhorho = iota^2 * h^-2 * sum w2 u - kappa *
-                    // h^-1 * sum w1 u` (likewise on z), times the cell
-                    // area -- the exact analogue of the old subtype
-                    // kernel's pre-scaled columns.
-                    let area = self.grid.cell_area(i, j);
-                    let a_rho = area / h_rho;
-                    let a_z = area / h_z;
-                    let a_rho_rho = area / (h_rho * h_rho);
-                    let a_zz = area / (h_z * h_z);
-                    let iota_rho = self.grid.rho().inv_jacobian()[i];
-                    let iota_z = self.grid.z().inv_jacobian()[j];
-                    let iota_rho_sq = self.grid.rho().inv_jacobian_sq()[i];
-                    let iota_z_sq = self.grid.z().inv_jacobian_sq()[j];
-                    let kappa_rho = self.grid.rho().curvature()[i];
-                    let kappa_z = self.grid.z().curvature()[j];
-                    let mut scaled = [[0.0; 5]; GNUM];
-                    for g in 0..GNUM {
-                        let base = g * 5;
-                        scaled[g][0] = area * jac[gnum][base];
-                        scaled[g][1] = a_rho
-                            * (jac[gnum][base + 1] * iota_rho - jac[gnum][base + 3] * kappa_rho);
-                        scaled[g][2] =
-                            a_z * (jac[gnum][base + 2] * iota_z - jac[gnum][base + 4] * kappa_z);
-                        scaled[g][3] = a_rho_rho * (jac[gnum][base + 3] * iota_rho_sq);
-                        scaled[g][4] = a_zz * (jac[gnum][base + 4] * iota_z_sq);
-                    }
-                    let omega_scale = area * dw_dxi;
-                    for merged in merged_emits(&pattern.emits, class, gnum, i, j, nz, ghost, dim) {
-                        let g = merged.col / dim;
-                        let mut v = 0.0;
-                        for k in 0..5 {
-                            if merged.w[k] != 0.0 {
-                                v += merged.w[k] * scaled[g][k];
-                            }
-                        }
-                        vals[cursor] = v;
-                        cursor += 1;
-                    }
-                    if JACOBIAN_STRUCTURE[gnum][JAC_COLS - 1] {
-                        vals[cursor] = omega_scale * jac[gnum][JAC_COLS - 1];
-                        cursor += 1;
-                    }
+                    self.stencil_row_values(pattern, class, gnum, i, j, params, vals, &mut cursor);
                 }
-                RowKind::ZBoundary { n, one_sided } => {
-                    boundary_vals_v2(
-                        &pattern.first_stencils,
-                        &self.grid,
-                        &self.scratch,
-                        params,
-                        gnum,
-                        i,
-                        j,
-                        BoundaryAxis::Z,
-                        one_sided,
-                        n,
-                        vals,
-                        &mut cursor,
-                    )?;
-                }
-                RowKind::RBoundary { n, one_sided } => {
-                    boundary_vals_v2(
-                        &pattern.first_stencils,
-                        &self.grid,
-                        &self.scratch,
-                        params,
-                        gnum,
-                        i,
-                        j,
-                        BoundaryAxis::R,
-                        one_sided,
-                        n,
-                        vals,
-                        &mut cursor,
-                    )?;
-                }
-                RowKind::CornerBoundary { n } => {
-                    boundary_vals_v2(
-                        &pattern.first_stencils,
-                        &self.grid,
-                        &self.scratch,
-                        params,
-                        gnum,
-                        i,
-                        j,
-                        BoundaryAxis::Corner,
-                        false,
-                        n,
-                        vals,
-                        &mut cursor,
-                    )?;
+                RowKind::ZBoundary { .. }
+                | RowKind::RBoundary { .. }
+                | RowKind::CornerBoundary { .. } => {
+                    if let Some((axis, one_sided, n)) = boundary {
+                        boundary_vals(
+                            &pattern.first_stencils,
+                            &self.grid,
+                            &self.scratch,
+                            params,
+                            gnum,
+                            i,
+                            j,
+                            axis,
+                            one_sided,
+                            n,
+                            vals,
+                            &mut cursor,
+                        )?;
+                    }
                 }
                 RowKind::Omega => {
                     // a[nnz] = 1.0 at the constrained column.
@@ -585,13 +507,80 @@ impl Assembler {
         Ok(())
     }
 
+    /// Write one stencil row's values at `(i, j)`: the transpose of
+    /// the residual's jet gather, scattering each emitted stencil
+    /// point's scaled partials through its merged weights.
+    #[allow(clippy::too_many_arguments)]
+    fn stencil_row_values(
+        &self,
+        pattern: &JacobianPattern,
+        class: StencilClass,
+        gnum: usize,
+        i: usize,
+        j: usize,
+        params: &ProblemParams,
+        vals: &mut [f64],
+        cursor: &mut usize,
+    ) {
+        let dim = self.grid.dim();
+        let nz = self.grid.nz_total();
+        let ghost = self.grid.ghost();
+        let h_rho = self.grid.rho().step();
+        let h_z = self.grid.z().step();
+        let idx = self.grid.idx(i, j);
+        let point = self.jet_point(idx, i, params, params.omega());
+        let jac = jacobian_physical(&point);
+        // Per source field, the scaled partials `D_k`: the
+        // transpose of `u_rho = iota * h^-1 * sum w1 u` and
+        // `u_rhorho = iota^2 * h^-2 * sum w2 u - kappa *
+        // h^-1 * sum w1 u` (likewise on z), times the cell
+        // area -- the exact analogue of the old subtype
+        // kernel's pre-scaled columns.
+        let area = self.grid.cell_area(i, j);
+        let a_rho = area / h_rho;
+        let a_z = area / h_z;
+        let a_rho_rho = area / (h_rho * h_rho);
+        let a_zz = area / (h_z * h_z);
+        let iota_rho = self.grid.rho().inv_jacobian()[i];
+        let iota_z = self.grid.z().inv_jacobian()[j];
+        let iota_rho_sq = self.grid.rho().inv_jacobian_sq()[i];
+        let iota_z_sq = self.grid.z().inv_jacobian_sq()[j];
+        let kappa_rho = self.grid.rho().curvature()[i];
+        let kappa_z = self.grid.z().curvature()[j];
+        let mut scaled = [[0.0; 5]; GNUM];
+        for g in 0..GNUM {
+            let base = g * 5;
+            scaled[g][0] = area * jac[gnum][base];
+            scaled[g][1] =
+                a_rho * (jac[gnum][base + 1] * iota_rho - jac[gnum][base + 3] * kappa_rho);
+            scaled[g][2] = a_z * (jac[gnum][base + 2] * iota_z - jac[gnum][base + 4] * kappa_z);
+            scaled[g][3] = a_rho_rho * (jac[gnum][base + 3] * iota_rho_sq);
+            scaled[g][4] = a_zz * (jac[gnum][base + 4] * iota_z_sq);
+        }
+        let omega_scale = area * params.dw_dxi();
+        for merged in merged_emits(&pattern.emits, class, gnum, i, j, nz, ghost, dim) {
+            let g = merged.col / dim;
+            let mut v = 0.0;
+            for k in 0..5 {
+                if merged.w[k] != 0.0 {
+                    v += merged.w[k] * scaled[g][k];
+                }
+            }
+            vals[*cursor] = v;
+            *cursor += 1;
+        }
+        if JACOBIAN_STRUCTURE[gnum][JAC_COLS - 1] {
+            vals[*cursor] = omega_scale * jac[gnum][JAC_COLS - 1];
+            *cursor += 1;
+        }
+    }
+
     /// Allocate and assemble the full Jacobian (pattern + values) of
     /// `fields` (see [`Assembler::jacobian_values_into`]).
     ///
     /// # Errors
     ///
-    /// As [`Assembler::jacobian_values_into`], and
-    /// [`AssemblyError::UnsupportedOrder`] for a non-fourth-order grid.
+    /// As [`Assembler::jacobian_values_into`].
     pub fn jacobian(
         &mut self,
         fields: &FieldSetV2,
@@ -678,9 +667,9 @@ pub fn uniform_grid_from_v1(grid: &Grid2d) -> Result<Grid2dV2, AssemblyError> {
 ///
 /// # Panics
 ///
-/// Panics with the underlying error if the v1 grid cannot be represented
-/// at order 4 (ghost != 2, or fewer than 8 cells per axis -- see
-/// [`uniform_grid_from_v1`]).
+/// Panics with the underlying [`AssemblyError`]: for example a v1
+/// grid that cannot be represented at order 4, or buffers built for
+/// another grid.
 #[track_caller]
 fn facade<T>(result: Result<T, AssemblyError>) -> T {
     match result {
@@ -1009,7 +998,7 @@ fn build_emit_lists(
 /// before any beyond-ghost folding (see [`merged_emits`]).
 #[derive(Debug, Clone)]
 struct StencilEmits {
-    /// `[class][row]` entry lists (the C `ja` sequences, folded).
+    /// `[class][row]` entry lists (the C `ja` sequences, unfolded).
     lists: [Vec<Vec<EmitEntry>>; 4],
 }
 
@@ -1082,7 +1071,8 @@ fn merged_emits(
 /// The fixed CSR structure of the 6-field Jacobian plus the omega row:
 /// the Rust mirror of `csr_allocate` + the `ia`/`ja` fills of
 /// `csr_gen_jacobian`. Values are refreshed per iterate with
-/// [`assemble_jacobian_values`].
+/// [`Assembler::jacobian_values_into`] (the v2 path) or
+/// [`assemble_jacobian_values`] (the facade).
 #[derive(Debug, Clone)]
 pub struct JacobianPattern {
     /// Row count (`GNUM * dim + 1`).
@@ -1177,6 +1167,9 @@ impl JacobianPattern {
 /// Build a pattern from grid totals alone: the one internal builder
 /// behind both [`JacobianPattern::new`] (v2 grid) and the facade
 /// [`JacobianPattern::build`] (v1 totals, no v2 grid constructed).
+/// The emit weights come from `stencils`; the row classification and
+/// boundary offsets are the C order-4 ones, which is why the public
+/// builders refuse other orders.
 fn build_pattern(
     nr_total: usize,
     nz_total: usize,
@@ -1492,7 +1485,7 @@ fn ias(off: i32, base: usize) -> usize {
 /// layout and routes through [`Assembler::jacobian_values_into`]
 /// (the workspace's grid is the one `grid` was converted from at
 /// [`Workspace::new`], and the pattern's dims are checked against it
-/// there).
+/// there). `grid` is unused; the workspace carries its own grid.
 ///
 /// # Panics
 ///
@@ -1591,7 +1584,7 @@ fn outer_rule(first: &Stencils, k: usize) -> Result<&Stencil1d, AssemblyError> {
 /// one-sided, all at accuracy 4) instead of hand-written tables.
 /// `psi` is ψ with its ghost cells filled by parity.
 #[allow(clippy::too_many_arguments)]
-fn boundary_vals_v2(
+fn boundary_vals(
     first: &Stencils,
     grid: &Grid2dV2,
     psi: &[f64],
@@ -2863,12 +2856,14 @@ mod tests {
     }
 
     /// The v2 Jacobian (through the facade) agrees entrywise with
-    /// the verbatim v1 assembly: `|a - b| <= 1e-13 * max(1, max |a| over the row)` at
-    /// the fixedphi fixture size (totals 10) and at a rich totals-12
-    /// state, reporting the worst plain (fields 0..4) and lambda rows
-    /// separately. The lambda rows stay C-like (analytic order-`p`
-    /// chain), so this must hold there too -- exactness is NR-24.
-    /// Row-scaled because some lambda entries are cancellations (owner decision 2026-12-10).
+    /// the verbatim v1 assembly: `|a - b| <= 1e-13 *
+    /// max(1, max |a| over the row)` at the fixedphi fixture size
+    /// (totals 10) and at a rich totals-12 state, reporting the
+    /// worst plain (fields 0..4) and lambda rows separately. The
+    /// lambda rows stay C-like (analytic order-`p` chain), so this
+    /// must hold there too -- exactness is NR-24. Row-scaled
+    /// because some lambda entries are cancellations (owner
+    /// decision 2026-12-10).
     #[test]
     fn jacobian_v2_matches_v1_entrywise() {
         let params = smoke_params();
