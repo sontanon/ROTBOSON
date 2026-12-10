@@ -1154,6 +1154,7 @@ dependencies = [
  "rbs-core",
  "rbs-io",
  "rbs-linalg",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

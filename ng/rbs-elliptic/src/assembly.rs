@@ -38,9 +38,13 @@
 //! rows are the symmetry conditions of `src/csr_symmetry.c`; the closing
 //! row is the omega constraint of `src/csr_omega_constraint.c`.
 
+use rbs_core::derivative::{DerivativeError, Derivatives, Direction, JetComponent, Jets};
 use rbs_core::diff::{diff1r, diff1z, diff2r, diff2z, Parity};
+use rbs_core::field::{Field, FieldError, FieldSet as FieldSetV2, Parities, Parity as ParityV2};
 use rbs_core::fields::{FieldSet, NUM_FIELDS};
 use rbs_core::grid::Grid2d;
+use rbs_core::mesh::{Axis, Edge, Grid2d as Grid2dV2, GridError, Map as CoreMap};
+use rbs_core::stencil::{Derivative, Order, StencilError};
 use rbs_core::stencils::{
     stencil_4th_cc, stencil_4th_cs, stencil_4th_sc, stencil_4th_ss, Stencil, StencilPoint,
     NUM_SUBTYPES,
@@ -48,8 +52,8 @@ use rbs_core::stencils::{
 use rbs_linalg::CsrMatrix;
 
 use crate::generated::kernels::{
-    jacobian_subtypes, residual_boundary, residual_interior, BoundaryPoint, JacobianPoint,
-    ResidualPoint, GNUM, JAC_COLS,
+    jacobian_subtypes, residual_boundary, residual_physical, BoundaryPoint, JacobianPoint,
+    JetPoint, GNUM, JAC_COLS,
 };
 
 /// The C driver's residual sign convention (`rescale = -1` from
@@ -94,6 +98,336 @@ impl ProblemParams {
     }
 }
 
+/// Everything that can go wrong in the v2 residual assembly.
+#[derive(Debug, thiserror::Error)]
+pub enum AssemblyError {
+    /// A derivative sweep failed.
+    #[error(transparent)]
+    Derivative(#[from] DerivativeError),
+    /// The field set does not match the grid.
+    #[error(transparent)]
+    Field(#[from] FieldError),
+    /// The grid itself is not representable.
+    #[error(transparent)]
+    Grid(#[from] GridError),
+    /// A stencil could not be built.
+    #[error(transparent)]
+    Stencil(#[from] StencilError),
+    /// The assembler currently supports fourth order only.
+    #[error("assembly supports order 4 only, got {0}")]
+    UnsupportedOrder(Order),
+    /// The transitional facade supports two ghost layers (order 4) only.
+    #[error("transitional facade supports ghost=2 (order 4), got {0}")]
+    UnsupportedGhost(usize),
+    /// A flat buffer has the wrong length.
+    #[error("{what}: expected {expected} values, got {actual}")]
+    Length {
+        /// What the buffer was meant to hold.
+        what: &'static str,
+        /// The length it should have had.
+        expected: usize,
+        /// The length it actually had.
+        actual: usize,
+    },
+}
+
+/// The v2-native residual assembler: [`Derivatives::jets_into`] for the
+/// physical jets, the `order + 2` regularization auxiliaries through
+/// [`Derivatives::derivative_into`], and the physical residual kernel
+/// scaled by the local cell area ([`DRIVER_RESCALE`] times
+/// `cell_area * R`, design doc D8).
+#[derive(Debug, Clone)]
+pub struct Assembler {
+    /// The grid the assembler (and its derivative operator) was built for.
+    grid: Grid2dV2,
+    /// The physical derivative operator on `grid` (closure accuracy equal
+    /// to the grid order, `q = p`, as the C).
+    derivatives: Derivatives,
+    /// Reusable jet storage filled by each residual evaluation.
+    jets: Jets,
+    /// The regularization auxiliaries `u6` and `u7`, field-major.
+    aux: Vec<f64>,
+    /// Radial derivatives of the auxiliaries, field-major.
+    aux_d_rho: Vec<f64>,
+    /// Scratch grid function for the `order + 2` log-derivative pass.
+    scratch: Vec<f64>,
+}
+
+impl Assembler {
+    /// Build an assembler for `grid`.
+    ///
+    /// # Errors
+    ///
+    /// [`AssemblyError::UnsupportedOrder`] unless the grid is fourth
+    /// order (the `order + 2` auxiliaries, boundary rows and the C
+    /// pattern logic are order-4/C-parity in NR-21), and the errors of
+    /// [`Derivatives::new`] otherwise.
+    pub fn new(grid: &Grid2dV2) -> Result<Self, AssemblyError> {
+        if grid.order() != Order::Four {
+            return Err(AssemblyError::UnsupportedOrder(grid.order()));
+        }
+        let derivatives = Derivatives::new(grid)?;
+        let dim = grid.dim();
+        Ok(Self {
+            grid: grid.clone(),
+            derivatives,
+            jets: Jets::new(grid),
+            aux: vec![0.0; 2 * dim],
+            aux_d_rho: vec![0.0; 2 * dim],
+            scratch: vec![0.0; dim],
+        })
+    }
+
+    /// The grid this assembler was built for.
+    #[must_use]
+    pub fn grid(&self) -> &Grid2dV2 {
+        &self.grid
+    }
+
+    /// Assemble the residual of `fields` into `f` (field-major, length
+    /// `GNUM * dim + 1`, the omega slot last), using the physical jets
+    /// on the real cells, the `order + 2` auxiliaries for the lambda
+    /// equation, and the Robin/decay boundary rows -- the v2 twin of
+    /// the C `rhs` sweep.
+    ///
+    /// # Errors
+    ///
+    /// [`AssemblyError::Length`] if `f` does not have `GNUM * dim + 1`
+    /// values, and the errors of the derivative sweeps otherwise.
+    pub fn residual_into(
+        &mut self,
+        fields: &FieldSetV2,
+        params: &ProblemParams,
+        f: &mut [f64],
+    ) -> Result<(), AssemblyError> {
+        let dim = self.grid.dim();
+        let expected = GNUM * dim + 1;
+        if f.len() != expected {
+            return Err(AssemblyError::Length {
+                what: "residual",
+                expected,
+                actual: f.len(),
+            });
+        }
+        self.derivatives.jets_into(fields, &mut self.jets)?;
+
+        let (nr, nz, g) = (
+            self.grid.nr_total(),
+            self.grid.nz_total(),
+            self.grid.ghost(),
+        );
+        let raised = self.grid.order().accuracy().raised_by(2)?;
+
+        // Regularization auxiliaries: order + 2 radial derivatives of
+        // log(alpha) and log(h), rescaled into Dr(alpha)/r and Dr(H)/r
+        // (the `REGULARIZATION_AUXILIARIES` block of `src/rhs.c`). Only
+        // the real cells are rescaled (the v1 loop covered the ghosts
+        // too); the v2 sweeps never read auxiliary ghosts.
+        self.derivatives.derivative_into(
+            Direction::Rho,
+            Derivative::First,
+            raised,
+            Field::LogAlpha.parities(),
+            &fields[Field::LogAlpha],
+            &mut self.scratch,
+        )?;
+        for i in g..nr {
+            let r = self.grid.rho().coordinate()[i];
+            for j in g..nz {
+                let idx = self.grid.idx(i, j);
+                // u6 = alpha * (Dr(log alpha) / r).
+                self.aux[idx] = self.scratch[idx] * fields[Field::LogAlpha][idx].exp() / r;
+            }
+        }
+        self.derivatives.derivative_into(
+            Direction::Rho,
+            Derivative::First,
+            raised,
+            Field::LogH.parities(),
+            &fields[Field::LogH],
+            &mut self.scratch,
+        )?;
+        for i in g..nr {
+            let r = self.grid.rho().coordinate()[i];
+            for j in g..nz {
+                let idx = self.grid.idx(i, j);
+                // u7 = 2H * (Dr(log h) / r).
+                self.aux[dim + idx] =
+                    self.scratch[idx] * 2.0 * (2.0 * fields[Field::LogH][idx]).exp() / r;
+            }
+        }
+        // The auxiliary as a function is even (odd derivative times the
+        // odd `1/r`), hence the even/even input parity.
+        let aux_parities = Parities {
+            rho: ParityV2::Even,
+            z: ParityV2::Even,
+        };
+        for k in 0..2 {
+            self.derivatives.derivative_into(
+                Direction::Rho,
+                Derivative::First,
+                raised,
+                aux_parities,
+                &self.aux[k * dim..(k + 1) * dim],
+                &mut self.aux_d_rho[k * dim..(k + 1) * dim],
+            )?;
+        }
+
+        let w = params.omega();
+        let l = params.l as f64;
+
+        // Interior rows: every non-ghost point short of the outer
+        // boundary (the ss/cs/sc positions included, like the C sweep).
+        for i in g..nr - 1 {
+            let rho = self.grid.rho().coordinate()[i];
+            for j in g..nz - 1 {
+                let idx = self.grid.idx(i, j);
+                let mut u = [0.0; GNUM];
+                let mut d_rho = [0.0; GNUM];
+                let mut d_z = [0.0; GNUM];
+                let mut d_rho_rho = [0.0; GNUM];
+                let mut d_zz = [0.0; GNUM];
+                for (k, field) in Field::ALL.into_iter().enumerate() {
+                    u[k] = self.jets[(field, JetComponent::Value)][idx];
+                    d_rho[k] = self.jets[(field, JetComponent::DRho)][idx];
+                    d_z[k] = self.jets[(field, JetComponent::DZ)][idx];
+                    d_rho_rho[k] = self.jets[(field, JetComponent::DRhoRho)][idx];
+                    d_zz[k] = self.jets[(field, JetComponent::DZZ)][idx];
+                }
+                let point = JetPoint {
+                    u,
+                    d_rho,
+                    d_z,
+                    d_rho_rho,
+                    d_zz,
+                    rho,
+                    l,
+                    m: params.m,
+                    w,
+                    q1: params.q1,
+                    q2: params.q2,
+                };
+                let aux = [self.aux_d_rho[idx], self.aux_d_rho[dim + idx]];
+                let rows = residual_physical(&point, aux);
+                let cell_area = self.grid.cell_area(i, j);
+                for k in 0..GNUM {
+                    f[k * dim + idx] = DRIVER_RESCALE * (cell_area * rows[k]);
+                }
+            }
+        }
+
+        // Outer-boundary Robin/decay rows: top row, right column, corner
+        // (the v1 order).
+        for i in g..nr - 1 {
+            self.boundary_row(params, w, f, i, nz - 1);
+        }
+        for j in g..nz - 1 {
+            self.boundary_row(params, w, f, nr - 1, j);
+        }
+        self.boundary_row(params, w, f, nr - 1, nz - 1);
+
+        // Omega constraint row: identically zero (its Jacobian row is
+        // the normalization condition).
+        f[GNUM * dim] = 0.0;
+        Ok(())
+    }
+
+    /// Allocate and assemble the residual of `fields` (see
+    /// [`Assembler::residual_into`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Assembler::residual_into`].
+    pub fn residual(
+        &mut self,
+        fields: &FieldSetV2,
+        params: &ProblemParams,
+    ) -> Result<Vec<f64>, AssemblyError> {
+        let mut f = vec![0.0; GNUM * self.grid.dim() + 1];
+        self.residual_into(fields, params, &mut f)?;
+        Ok(f)
+    }
+
+    /// Write the six `rhs_bdry` rows at one outer-boundary point from
+    /// the jets (`Value`/`DRho`/`DZ` components).
+    fn boundary_row(&self, params: &ProblemParams, w: f64, f: &mut [f64], i: usize, j: usize) {
+        let dim = self.grid.dim();
+        let idx = self.grid.idx(i, j);
+        let mut u = [0.0; GNUM];
+        let mut dr_u = [0.0; GNUM];
+        let mut dz_u = [0.0; GNUM];
+        for (k, field) in Field::ALL.into_iter().enumerate() {
+            u[k] = self.jets[(field, JetComponent::Value)][idx];
+            dr_u[k] = self.jets[(field, JetComponent::DRho)][idx];
+            dz_u[k] = self.jets[(field, JetComponent::DZ)][idx];
+        }
+        let point = BoundaryPoint {
+            u,
+            dr_u,
+            dz_u,
+            r: self.grid.rho().coordinate()[i],
+            z: self.grid.z().coordinate()[j],
+            dr: self.grid.rho().cell_width()[i],
+            dz: self.grid.z().cell_width()[j],
+            l: params.l as f64,
+            m: params.m,
+            w,
+            rescale: DRIVER_RESCALE,
+        };
+        let vals = residual_boundary(&point);
+        for k in 0..GNUM {
+            f[k * dim + idx] = vals[k];
+        }
+    }
+}
+
+/// The v2 grid with the same totals, steps, and ghost layers as the v1
+/// `grid` (which is exactly a uniform order-4 grid: `n_cells = total -
+/// ghost` on each axis).
+///
+/// # Errors
+///
+/// [`AssemblyError::UnsupportedGhost`] unless `ghost == 2`, and the
+/// errors of building the v2 axes/grid otherwise (in particular fewer
+/// than 8 cells per axis).
+pub fn uniform_grid_from_v1(grid: &Grid2d) -> Result<Grid2dV2, AssemblyError> {
+    if grid.ghost() != 2 {
+        return Err(AssemblyError::UnsupportedGhost(grid.ghost()));
+    }
+    let rho = Axis::new(
+        grid.nr_total() - 2,
+        CoreMap::Uniform { step: grid.dr() },
+        Edge::Symmetry,
+        Edge::Outer,
+        Order::Four,
+    )?;
+    let z = Axis::new(
+        grid.nz_total() - 2,
+        CoreMap::Uniform { step: grid.dz() },
+        Edge::Symmetry,
+        Edge::Outer,
+        Order::Four,
+    )?;
+    Ok(Grid2dV2::new(rho, z, Order::Four)?)
+}
+
+/// Transitional v1 facade conversion (deleted in NR-23 after NR-22a):
+/// the v1 signatures are infallible, so a conversion failure panics
+/// here instead of propagating.
+///
+/// # Panics
+///
+/// Panics with the underlying error if the v1 grid cannot be represented
+/// at order 4 (ghost != 2, or fewer than 8 cells per axis -- see
+/// [`uniform_grid_from_v1`]).
+#[track_caller]
+fn facade<T>(result: Result<T, AssemblyError>) -> T {
+    match result {
+        Ok(v) => v,
+        Err(e) => panic!("transitional v1 facade: {e}"),
+    }
+}
+
 /// Reusable derivative workspace: the physical derivative grids of the
 /// six fields plus the two regularization auxiliaries (`ctx->Dr_u` …
 /// `ctx->Dr_u_aux` in the C).
@@ -115,13 +449,27 @@ pub struct Workspace {
     dr_u_aux: Vec<f64>,
     /// Scratch field for the order + 2 log-derivative pass.
     scratch: Vec<f64>,
+    /// The v2 residual assembler behind the transitional v1 facade
+    /// (deleted in NR-23 after NR-22a).
+    assembler: Assembler,
+    /// The current fields copied into v2 layout for `assembler`.
+    fields_v2: FieldSetV2,
 }
 
 impl Workspace {
     /// Allocate a workspace for `grid`.
+    ///
+    /// # Panics
+    ///
+    /// Panics through the transitional v1 facade if `grid` cannot be
+    /// represented at order 4 (ghost != 2, or fewer than 8 cells per
+    /// axis -- see [`uniform_grid_from_v1`]).
     #[must_use]
     pub fn new(grid: &Grid2d) -> Self {
         let dim = grid.dim();
+        let assembler =
+            facade(uniform_grid_from_v1(grid).and_then(|grid_v2| Assembler::new(&grid_v2)));
+        let fields_v2 = FieldSetV2::zeros(assembler.grid());
         Self {
             dr_u: vec![0.0; NUM_FIELDS * dim],
             dz_u: vec![0.0; NUM_FIELDS * dim],
@@ -130,6 +478,8 @@ impl Workspace {
             u_aux: vec![0.0; 2 * dim],
             dr_u_aux: vec![0.0; 2 * dim],
             scratch: vec![0.0; dim],
+            assembler,
+            fields_v2,
         }
     }
 
@@ -221,24 +571,28 @@ impl Workspace {
     }
 
     /// Physical `Dr_u` value of field `k` at flat index `idx`.
+    #[cfg(test)]
     #[must_use]
     fn dr(&self, k: usize, idx: usize) -> f64 {
         self.dr_u[k * self.dim() + idx]
     }
 
     /// Physical `Dz_u` value of field `k` at flat index `idx`.
+    #[cfg(test)]
     #[must_use]
     fn dz(&self, k: usize, idx: usize) -> f64 {
         self.dz_u[k * self.dim() + idx]
     }
 
     /// Physical `Drr_u` value of field `k` at flat index `idx`.
+    #[cfg(test)]
     #[must_use]
     fn drr(&self, k: usize, idx: usize) -> f64 {
         self.drr_u[k * self.dim() + idx]
     }
 
     /// Physical `Dzz_u` value of field `k` at flat index `idx`.
+    #[cfg(test)]
     #[must_use]
     fn dzz(&self, k: usize, idx: usize) -> f64 {
         self.dzz_u[k * self.dim() + idx]
@@ -256,6 +610,16 @@ impl Workspace {
 /// Assemble the global residual (the `rhs` port), field-major like the C
 /// `f` array with the omega slot last: length `GNUM * dim + 1`,
 /// `f[w_idx] = 0`.
+///
+/// Transitional v1 facade: copies `fields` into the v2 layout of the
+/// workspace's [`Assembler`] (one memcpy -- the layouts are identical)
+/// and routes through the v2 residual assembly (deleted in NR-23 after
+/// NR-22a moves the callers).
+///
+/// # Panics
+///
+/// Panics through the transitional facade if the v2 assembly fails (see
+/// [`uniform_grid_from_v1`]); `ws` must have been built for `grid`.
 #[must_use]
 pub fn assemble_residual(
     grid: &Grid2d,
@@ -263,94 +627,17 @@ pub fn assemble_residual(
     params: &ProblemParams,
     ws: &mut Workspace,
 ) -> Vec<f64> {
-    let dim = grid.dim();
-    let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
-    ws.recompute(grid, fields, 4);
-    let w = params.omega();
-    let l = params.l as f64;
-    let mut f = vec![0.0; GNUM * dim + 1];
-
-    // Interior rows: every non-ghost point short of the outer boundary
-    // (the ss/cs/sc positions included, like the C sweep).
-    for i in g..nr - 1 {
-        let r = grid.r(i);
-        for j in g..nz - 1 {
-            let idx = grid.idx(i, j);
-            let p = ResidualPoint {
-                u: [
-                    fields.at(0, idx),
-                    fields.at(1, idx),
-                    fields.at(2, idx),
-                    fields.at(3, idx),
-                    fields.at(4, idx),
-                    fields.at(5, idx),
-                ],
-                dr_u: [
-                    ws.dr(0, idx),
-                    ws.dr(1, idx),
-                    ws.dr(2, idx),
-                    ws.dr(3, idx),
-                    ws.dr(4, idx),
-                    ws.dr(5, idx),
-                ],
-                dz_u: [
-                    ws.dz(0, idx),
-                    ws.dz(1, idx),
-                    ws.dz(2, idx),
-                    ws.dz(3, idx),
-                    ws.dz(4, idx),
-                    ws.dz(5, idx),
-                ],
-                drr_u: [
-                    ws.drr(0, idx),
-                    ws.drr(1, idx),
-                    ws.drr(2, idx),
-                    ws.drr(3, idx),
-                    ws.drr(4, idx),
-                    ws.drr(5, idx),
-                ],
-                dzz_u: [
-                    ws.dzz(0, idx),
-                    ws.dzz(1, idx),
-                    ws.dzz(2, idx),
-                    ws.dzz(3, idx),
-                    ws.dzz(4, idx),
-                    ws.dzz(5, idx),
-                ],
-                dr_aux: [ws.dr_u_aux[idx], ws.dr_u_aux[dim + idx]],
-                dr: grid.dr(),
-                dz: grid.dz(),
-                r,
-                l,
-                m: params.m,
-                w,
-                q1: params.q1,
-                q2: params.q2,
-                rescale: DRIVER_RESCALE,
-            };
-            let vals = residual_interior(&p);
-            for k in 0..GNUM {
-                f[k * dim + idx] = vals[k];
-            }
-        }
-    }
-
-    // Outer-boundary Robin/decay rows: top row, right column, corner.
-    for i in g..nr - 1 {
-        write_boundary_row(grid, fields, params, ws, &mut f, i, nz - 1);
-    }
-    for j in g..nz - 1 {
-        write_boundary_row(grid, fields, params, ws, &mut f, nr - 1, j);
-    }
-    write_boundary_row(grid, fields, params, ws, &mut f, nr - 1, nz - 1);
-
-    // Omega constraint row: identically zero (its Jacobian row is the
-    // normalization condition).
-    f[GNUM * dim] = 0.0;
+    ws.fields_v2
+        .as_mut_slice()
+        .copy_from_slice(fields.as_slice());
+    let mut f = vec![0.0; GNUM * grid.dim() + 1];
+    facade(ws.assembler.residual_into(&ws.fields_v2, params, &mut f));
     f
 }
 
-/// Write the six `rhs_bdry` rows at one outer-boundary point.
+/// Write the six `rhs_bdry` rows at one outer-boundary point (the v1
+/// form, kept only for the `#[cfg(test)]` v1 residual reference).
+#[cfg(test)]
 fn write_boundary_row(
     grid: &Grid2d,
     fields: &FieldSet,
@@ -1307,6 +1594,7 @@ fn boundary_vals(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generated::kernels::{residual_interior, ResidualPoint};
     use crate::initial::{initial_guess, InitialGuess, SolveState};
 
     fn smoke_params() -> ProblemParams {
@@ -1546,6 +1834,175 @@ mod tests {
             "lambda rows: worst relative deviation {worst_lambda}"
         );
         let _ = &mut f0;
+    }
+
+    /// The verbatim pre-v2 residual assembly (the old
+    /// `assemble_residual` body, driven by the still-present v1
+    /// `Workspace::recompute` buffers and `residual_interior`): the
+    /// reference for the entrywise v1-vs-v2 test below. Becomes a
+    /// self-contained copy in 4c, deleted in NR-23.
+    fn residual_reference_v1(
+        grid: &Grid2d,
+        fields: &FieldSet,
+        params: &ProblemParams,
+        ws: &mut Workspace,
+    ) -> Vec<f64> {
+        let dim = grid.dim();
+        let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
+        ws.recompute(grid, fields, 4);
+        let w = params.omega();
+        let l = params.l as f64;
+        let mut f = vec![0.0; GNUM * dim + 1];
+
+        // Interior rows: every non-ghost point short of the outer boundary
+        // (the ss/cs/sc positions included, like the C sweep).
+        for i in g..nr - 1 {
+            let r = grid.r(i);
+            for j in g..nz - 1 {
+                let idx = grid.idx(i, j);
+                let p = ResidualPoint {
+                    u: [
+                        fields.at(0, idx),
+                        fields.at(1, idx),
+                        fields.at(2, idx),
+                        fields.at(3, idx),
+                        fields.at(4, idx),
+                        fields.at(5, idx),
+                    ],
+                    dr_u: [
+                        ws.dr(0, idx),
+                        ws.dr(1, idx),
+                        ws.dr(2, idx),
+                        ws.dr(3, idx),
+                        ws.dr(4, idx),
+                        ws.dr(5, idx),
+                    ],
+                    dz_u: [
+                        ws.dz(0, idx),
+                        ws.dz(1, idx),
+                        ws.dz(2, idx),
+                        ws.dz(3, idx),
+                        ws.dz(4, idx),
+                        ws.dz(5, idx),
+                    ],
+                    drr_u: [
+                        ws.drr(0, idx),
+                        ws.drr(1, idx),
+                        ws.drr(2, idx),
+                        ws.drr(3, idx),
+                        ws.drr(4, idx),
+                        ws.drr(5, idx),
+                    ],
+                    dzz_u: [
+                        ws.dzz(0, idx),
+                        ws.dzz(1, idx),
+                        ws.dzz(2, idx),
+                        ws.dzz(3, idx),
+                        ws.dzz(4, idx),
+                        ws.dzz(5, idx),
+                    ],
+                    dr_aux: [ws.dr_u_aux[idx], ws.dr_u_aux[dim + idx]],
+                    dr: grid.dr(),
+                    dz: grid.dz(),
+                    r,
+                    l,
+                    m: params.m,
+                    w,
+                    q1: params.q1,
+                    q2: params.q2,
+                    rescale: DRIVER_RESCALE,
+                };
+                let vals = residual_interior(&p);
+                for k in 0..GNUM {
+                    f[k * dim + idx] = vals[k];
+                }
+            }
+        }
+
+        // Outer-boundary Robin/decay rows: top row, right column, corner.
+        for i in g..nr - 1 {
+            write_boundary_row(grid, fields, params, ws, &mut f, i, nz - 1);
+        }
+        for j in g..nz - 1 {
+            write_boundary_row(grid, fields, params, ws, &mut f, nr - 1, j);
+        }
+        write_boundary_row(grid, fields, params, ws, &mut f, nr - 1, nz - 1);
+
+        // Omega constraint row: identically zero (its Jacobian row is the
+        // normalization condition).
+        f[GNUM * dim] = 0.0;
+        f
+    }
+
+    /// The v2 residual (through the facade) agrees entrywise with the
+    /// verbatim v1 assembly: `|a - b| <= 1e-13 * max(1, |a|)` at the
+    /// fixedphi fixture size (totals 10) and at a rich totals-12 state
+    /// (the construction mirrored from
+    /// `check_jacobian_fd_at_rich_state`, ghosts even-mirrored -- the
+    /// v2 sweeps never read input ghosts, so agreement holds on
+    /// on-manifold states).
+    #[test]
+    fn residual_v2_matches_v1_entrywise() {
+        let params = smoke_params();
+        for totals in [10usize, 12] {
+            let grid = Grid2d::new(totals, totals, 2, 0.25, 0.25);
+            let mut state = smoke_state(&grid);
+            if totals == 12 {
+                // Smooth, parity-even offsets on every field: nonzero
+                // derivatives, nonzero cross terms.
+                let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
+                let wr = std::f64::consts::FRAC_PI_4;
+                let amps = [0.05, 0.03, 0.04, 0.06, 0.02, 0.01];
+                for (k, &amp) in amps.iter().enumerate() {
+                    for i in g..nr {
+                        let r = grid.r(i);
+                        for j in g..nz {
+                            let z = grid.z(j);
+                            let idx = grid.idx(i, j);
+                            let v = amp * (wr * r).cos() * (wr * z).cos();
+                            state.fields.set(k, idx, state.fields.at(k, idx) + v);
+                        }
+                    }
+                    for i in 0..g {
+                        for j in 0..nz {
+                            let m = grid.idx(2 * g - 1 - i, j);
+                            state.fields.set(k, grid.idx(i, j), state.fields.at(k, m));
+                        }
+                    }
+                    for i in 0..nr {
+                        for j in 0..g {
+                            let m = grid.idx(i, 2 * g - 1 - j);
+                            state.fields.set(k, grid.idx(i, j), state.fields.at(k, m));
+                        }
+                    }
+                }
+            }
+            let mut ws_reference = Workspace::new(&grid);
+            let reference = residual_reference_v1(&grid, &state.fields, &params, &mut ws_reference);
+            let mut ws = Workspace::new(&grid);
+            let actual = assemble_residual(&grid, &state.fields, &params, &mut ws);
+
+            assert_eq!(actual.len(), reference.len(), "totals {totals}");
+            let dim = grid.dim();
+            let nz = grid.nz_total();
+            let mut worst_ratio = 0.0f64;
+            let mut worst_at = 0usize;
+            for (idx, (&a, &b)) in reference.iter().zip(actual.iter()).enumerate() {
+                let ratio = (a - b).abs() / a.abs().max(1.0);
+                if ratio > worst_ratio {
+                    worst_ratio = ratio;
+                    worst_at = idx;
+                }
+            }
+            let (field, cell) = (worst_at / dim, worst_at % dim);
+            assert!(
+                worst_ratio <= 1e-13,
+                "totals {totals}: worst entrywise ratio {worst_ratio:.3e} at \
+                 field {field}, i={}, j={}",
+                cell / nz,
+                cell % nz
+            );
+        }
     }
 
     /// The generated SymPy-structural nonzero pattern of the physical-jet
