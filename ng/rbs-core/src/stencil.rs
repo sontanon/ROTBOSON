@@ -484,6 +484,15 @@ impl Stencils {
     pub fn half_width(&self) -> usize {
         self.interior_accuracy.half_width()
     }
+
+    /// The rule for cell `row` on an axis of `n_total` cells: the closure
+    /// `outer(k)` for the last `half_width()` cells (`k = n_total − 1 −
+    /// row`), the interior rule elsewhere. This is the rule every
+    /// derivative sweep applies, so the Jacobian can reuse the same choice.
+    pub fn rule_for_row(&self, row: usize, n_total: usize) -> &Stencil1d {
+        self.outer(n_total - 1 - row)
+            .unwrap_or_else(|| self.interior())
+    }
 }
 
 #[cfg(test)]

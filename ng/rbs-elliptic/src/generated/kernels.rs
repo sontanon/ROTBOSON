@@ -11,6 +11,10 @@
 //!   `dR_i/dw` with no `dw/dxi` factor).  `JACOBIAN_STRUCTURE` is the
 //!   SymPy-structural nonzero pattern of `jacobian_physical`, and
 //!   `JET_COMPONENTS` names the five jet components in that column order.
+//!   Both take the regularization auxiliaries `aux = [Dr_u6, Dr_u7]` as
+//!   inputs; `jacobian_aux_physical` gives `dR_i/d(aux)` (the lambda row
+//!   only, `AUX_STRUCTURE`), which the assembly multiplies by the exact
+//!   derivative of its `order + 2` auxiliary chain.
 //!   The assembly (`rbs-elliptic::assembly`) scales the rows by the local
 //!   cell area and scatters the jet columns onto the stencil weights.
 //! * `residual_boundary` mirrors `rhs_bdry()`: Robin / exponential-decay
@@ -31,6 +35,11 @@ pub const GNUM: usize = 6;
 /// Jacobian columns: the five [`JET_COMPONENTS`] of each of the `GNUM`
 /// fields, plus omega.
 pub const JAC_COLS: usize = GNUM * JET_COMPONENTS.len() + 1;
+
+/// Regularization auxiliaries `[Dr_u6, Dr_u7]` taken by
+/// [`residual_physical`] and [`jacobian_physical`], and the columns of
+/// [`jacobian_aux_physical`].
+pub const AUX_COLS: usize = 2;
 
 
 /// Point-local inputs of [`residual_physical`] and [`jacobian_physical`]
@@ -204,9 +213,11 @@ pub const JACOBIAN_STRUCTURE: [[bool; JAC_COLS]; GNUM] = [
 /// `dR_i/d(jet_k)` of field `g` for
 /// `k in [value, d_rho, d_z, d_rho_rho, d_zz]`, and column `30` is
 /// `dR_i/dw` (not pre-multiplied by `dw/dxi`). There is no step
-/// factor and no rescale.
+/// factor and no rescale. `aux` is `[Dr_u6, Dr_u7]` as in
+/// [`residual_physical`]; it is held fixed here (its own dependence
+/// on the grid values goes through [`jacobian_aux_physical`]).
 #[must_use]
-pub fn jacobian_physical(p: &JetPoint) -> [[f64; JAC_COLS]; GNUM] {
+pub fn jacobian_physical(p: &JetPoint, aux: [f64; AUX_COLS]) -> [[f64; JAC_COLS]; GNUM] {
     // Point-local inputs and derived locals
     let u1 = p.u[0];
     let u2 = p.u[1];
@@ -226,6 +237,7 @@ pub fn jacobian_physical(p: &JetPoint) -> [[f64; JAC_COLS]; GNUM] {
     let dz6 = p.d_z[5];
     let drr1 = p.d_rho_rho[0];
     let drr3 = p.d_rho_rho[2];
+    let dr_u6 = aux[0];
     let r = p.rho;
     let r2 = r * r;
     let l = p.l;
@@ -248,13 +260,47 @@ pub fn jacobian_physical(p: &JetPoint) -> [[f64; JAC_COLS]; GNUM] {
     let phi2 = phi * phi;
     let phi2or2 = phior * phior;
     let q1 = p.q1;
-    let q2 = p.q2;
     [
         [dr2.powi(2)*h2*r2*alpha2.recip() + dz2.powi(2)*h2*r2*alpha2.recip() + 16.0*PI*a2*phi2*alpha2.recip()*wpl_omega.powi(2), 2.0*dr1 + dr3 + r.recip(), 2.0*dz1 + dz3, 1.0, 1.0, -16.0*PI*a2*l*phi2*wpl_omega*alpha2.recip(), -dr2*h2*r2*alpha2.recip(), -dz2*h2*r2*alpha2.recip(), 0.0, 0.0, -dr2.powi(2)*h2*r2*alpha2.recip() - dz2.powi(2)*h2*r2*alpha2.recip(), dr1, dz1, 0.0, 0.0, 8.0*PI*a2*m2*phi2 - 16.0*PI*a2*phi2*alpha2.recip()*wpl_omega.powi(2), 0.0, 0.0, 0.0, 0.0, 8.0*PI*a2*m2*phi*rl - 16.0*PI*a2*phi*rl*alpha2.recip()*wpl_omega.powi(2), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -16.0*PI*a2*phi2*wpl_omega*alpha2.recip()],
         [0.0, -dr2, -dz2, 0.0, 0.0, -16.0*PI*a2*l.powi(2)*phi2or2*h2.recip(), -dr1 + 3.0*dr3 + 3.0*r.recip(), -dz1 + 3.0*dz3, 1.0, 1.0, 32.0*PI*a2*l*phi2or2*wpl_omega*h2.recip(), 3.0*dr2, 3.0*dz2, 0.0, 0.0, -32.0*PI*a2*l*phi2or2*wpl_omega*h2.recip(), 0.0, 0.0, 0.0, 0.0, -32.0*PI*a2*l*phior*rlm1*wpl_omega*h2.recip(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -16.0*PI*a2*l*phi2or2*h2.recip()],
         [-dr2.powi(2)*h2*r2*alpha2.recip() - dz2.powi(2)*h2*r2*alpha2.recip(), dr3 + r.recip(), dz3, 0.0, 0.0, 0.0, dr2*h2*r2*alpha2.recip(), dz2*h2*r2*alpha2.recip(), 0.0, 0.0, dr2.powi(2)*h2*r2*alpha2.recip() + dz2.powi(2)*h2*r2*alpha2.recip() - 16.0*PI*a2*l.powi(2)*phi2or2*h2.recip(), dr1 + 2.0*dr3 + 2.0*r.recip(), dz1 + 2.0*dz3, 1.0, 1.0, 8.0*PI*a2*m2*phi2or2*r2 + 16.0*PI*a2*l.powi(2)*phi2or2*h2.recip(), 0.0, 0.0, 0.0, 0.0, 8.0*PI*a2*m2*phior*r2*rlm1 + 16.0*PI*a2*l.powi(2)*phior*rlm1*h2.recip(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         [(0.5)*dr2.powi(2)*h2*r2*alpha2.recip() + (0.5)*dz2.powi(2)*h2*r2*alpha2.recip() - 8.0*PI*a2*phi2or2*r2*alpha2.recip()*wpl_omega.powi(2), -dr3 - r.recip(), -dz3, 0.0, 0.0, 8.0*PI*a2*l*phi2or2*r2*wpl_omega*alpha2.recip(), -0.5*dr2*h2*r2*alpha2.recip(), -0.5*dz2*h2*r2*alpha2.recip(), 0.0, 0.0, -0.5*dr2.powi(2)*h2*r2*alpha2.recip() - 0.5*dz2.powi(2)*h2*r2*alpha2.recip() + 8.0*PI*a2*l.powi(2)*phi2or2*h2.recip(), -dr1, -dz1, 0.0, 0.0, -8.0*PI*a2*l.powi(2)*phi2or2*h2.recip() + 8.0*PI*a2*phi2or2*r2*alpha2.recip()*wpl_omega.powi(2), 0.0, 0.0, 1.0, 1.0, 8.0*PI*l.powi(2)*phior*rlm1 + 8.0*PI*dr5*l*r*rlm1.powi(2) - 8.0*PI*a2*l.powi(2)*phior*rlm1*h2.recip() + 8.0*PI*a2*phior*r2*rlm1*alpha2.recip()*wpl_omega.powi(2), 8.0*PI*dr5*r2*rlm1.powi(2) + 8.0*PI*l*phior*r*rlm1, 8.0*PI*dz5*r2*rlm1.powi(2), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0*PI*a2*phi2or2*r2*wpl_omega*alpha2.recip()],
         [-2.0*a2*psi*wpl_omega.powi(2)/alpha2, dr5 + l*psi*r.recip(), dz5, 0.0, 0.0, 2.0*a2*l*psi*wpl_omega*alpha2.recip(), 0.0, 0.0, 0.0, 0.0, 2.0*l.powi(2)*lambda*psi*h2.recip(), dr5 + l*psi*r.recip(), dz5, 0.0, 0.0, -2.0*a2*m2*psi + 2.0*a2*psi*wpl_omega.powi(2)/alpha2, 0.0, 0.0, 0.0, 0.0, -a2*m2 + dr1*l*r.recip() + dr3*l*r.recip() + a2*wpl_omega.powi(2)/alpha2 - l.powi(2)*lambda*h2.recip(), dr1 + dr3 + r.recip() + 2.0*l*r.recip(), dz1 + dz3, 1.0, 1.0, -l.powi(2)*psi*h2.recip(), 0.0, 0.0, 0.0, 0.0, 2.0*a2*psi*wpl_omega/alpha2],
-        [4.0*dr2.powi(2)*alpha2.recip()*h2.powi(2) + 2.0*dr2.powi(2)*h2*lambda*r2*alpha2.recip() + 2.0*dz2.powi(2)*alpha2.recip()*h2.powi(2), -dr6 + 4.0*dr1*lambda - 2.0*lambda*r.recip() - 4.0*dr3*h2*r.powi(-2) - 2.0*q1*h2*r.powi(-3) + 4.0*dr1*q1*h2*r.powi(-2), dz6, 2.0*q1*h2*r.powi(-2) + 2.0*lambda, 0.0, 0.0, -4.0*dr2*alpha2.recip()*h2.powi(2) - 2.0*dr2*h2*lambda*r2*alpha2.recip(), -2.0*dz2*alpha2.recip()*h2.powi(2), 0.0, 0.0, 4.0*dr1.powi(2)*q1*h2*r.powi(-2) - 8.0*dr1*dr3*h2*r.powi(-2) - 4.0*dr1*q1*h2*r.powi(-3) - 8.0*dr2.powi(2)*alpha2.recip()*h2.powi(2) - 2.0*dr2.powi(2)*h2*lambda*r2*alpha2.recip() + 8.0*dr3.powi(2)*q2*h2*r.powi(-2) + 8.0*dr3.powi(2)*h2.powi(3)*(r.powi(2)*h2.powi(2) + 2.0*h2*lambda*r.powi(2)*r2 + r.powi(2)*r2.powi(2)*lambda.powi(2)).recip() - 16.0*dr3.powi(2)*h2.powi(2)*(h2*r.powi(2) + lambda*r.powi(2)*r2).recip() - 4.0*dr3.powi(2)*h2*r.powi(-2) + 8.0*dr3*dr6*h2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() - 8.0*dr3*dr6*h2*(h2 + lambda*r2).recip() - 4.0*dr3*q2*h2*r.powi(-3) + 16.0*dr3*lambda*h2.powi(2)*(r*h2.powi(2) + 2.0*h2*lambda*r*r2 + r*r2.powi(2)*lambda.powi(2)).recip() - 16.0*dr3*h2*lambda*(h2*r + lambda*r*r2).recip() + 32.0*PI*dr5.powi(2)*h2*rlm1.powi(2) + 64.0*PI*dr5*h2*l*phior*r.recip()*rlm1 + 2.0*dr6.powi(2)*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*dr6*h2*lambda*r*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*drr1*q1*h2*r.powi(-2) + 4.0*drr3*q2*h2*r.powi(-2) - 4.0*dz2.powi(2)*alpha2.recip()*h2.powi(2) - 8.0*dz3.powi(2)*lambda*h2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*dz3.powi(2)*h2*lambda*(h2 + lambda*r2).recip() + 8.0*dz3*dz6*h2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() - 8.0*dz3*dz6*h2*(h2 + lambda*r2).recip() + 2.0*dz6.powi(2)*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*h2*lambda.powi(2)/(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)) + 16.0*PI*h2*lambda*m2*phi2, -dr6 + 4.0*dr3*lambda + 2.0*lambda*r.recip() - 4.0*dr1*h2*r.powi(-2) - 4.0*dr3*h2*r.powi(-2) - 8.0*dr3*h2.powi(2)*(h2*r.powi(2) + lambda*r.powi(2)*r2).recip() - 4.0*dr6*h2*(h2 + lambda*r2).recip() - 2.0*q2*h2*r.powi(-3) - 8.0*h2*lambda/(h2*r + lambda*r*r2) + 8.0*dr3*q2*h2*r.powi(-2), dz6 - 4.0*dz6*h2*(h2 + lambda*r2).recip() + 8.0*dz3*h2*lambda*(h2 + lambda*r2).recip(), 2.0*q2*h2*r.powi(-2) + 2.0*lambda, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 32.0*PI*dr5*h2*l*r.recip()*rlm1.powi(2) + 32.0*PI*dr5*l*lambda*r.recip()*r2*rlm1.powi(2) + 16.0*PI*h2*lambda*m2*phi*rl + 16.0*PI*m2*phi*r2*rl*lambda.powi(2), 32.0*PI*dr5*h2*rlm1.powi(2) + 32.0*PI*dr5*lambda*r2*rlm1.powi(2) + 32.0*PI*h2*l*phior*r.recip()*rlm1 + 32.0*PI*l*lambda*phior*r.recip()*r2*rlm1, 0.0, 0.0, 0.0, 2.0*dr1.powi(2) + 2.0*dr3.powi(2) + 2.0*drr1 + 2.0*drr3 - 2.0*dr1*r.recip() + 2.0*dr3*r.recip() - 8.0*lambda/(h2 + lambda*r2) - 8.0*dr3*h2*(h2*r + lambda*r*r2).recip() - 4.0*dr6*r*(h2 + lambda*r2).recip() + dr6.powi(2)*r2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*dz3.powi(2)*h2*(h2 + lambda*r2).recip() + dz6.powi(2)*r2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*r2*lambda.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 16.0*PI*dr5.powi(2)*r2*rlm1.powi(2) + 8.0*PI*h2*m2*phi2 - dr2.powi(2)*h2*r2*alpha2.recip() + 4.0*dr3.powi(2)*r2*h2.powi(2)*(r.powi(2)*h2.powi(2) + 2.0*h2*lambda*r.powi(2)*r2 + r.powi(2)*r2.powi(2)*lambda.powi(2)).recip() + 16.0*PI*lambda*m2*phi2*r2 + 4.0*dr3*dr6*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*dr3*h2*lambda*r2*(r*h2.powi(2) + 2.0*h2*lambda*r*r2 + r*r2.powi(2)*lambda.powi(2)).recip() + 4.0*dr6*lambda*r*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*dz3*dz6*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() - 4.0*dz3.powi(2)*h2*lambda*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 32.0*PI*dr5*l*phior*r.recip()*r2*rlm1, -dr1 - dr3 + 3.0*r.recip() - 4.0*dr3*h2*(h2 + lambda*r2).recip() - 2.0*dr6*r2*(h2 + lambda*r2).recip() - 4.0*lambda*r*(h2 + lambda*r2).recip(), dz1 + dz3 - 4.0*dz3*h2*(h2 + lambda*r2).recip() - 2.0*dz6*r2*(h2 + lambda*r2).recip(), 1.0, 1.0, 0.0],
+        [4.0*dr2.powi(2)*alpha2.recip()*h2.powi(2) + 2.0*dr2.powi(2)*h2*lambda*r2*alpha2.recip() - 2.0*dr_u6*q1*h2*r.recip()*alpha.recip() + 2.0*dz2.powi(2)*alpha2.recip()*h2.powi(2), -dr6 + 4.0*dr1*lambda - 2.0*lambda*r.recip() - 4.0*dr3*h2*r.powi(-2), dz6, 2.0*lambda, 0.0, 0.0, -4.0*dr2*alpha2.recip()*h2.powi(2) - 2.0*dr2*h2*lambda*r2*alpha2.recip(), -2.0*dz2*alpha2.recip()*h2.powi(2), 0.0, 0.0, -8.0*dr1*dr3*h2*r.powi(-2) - 8.0*dr2.powi(2)*alpha2.recip()*h2.powi(2) - 2.0*dr2.powi(2)*h2*lambda*r2*alpha2.recip() + 8.0*dr3.powi(2)*h2.powi(3)*(r.powi(2)*h2.powi(2) + 2.0*h2*lambda*r.powi(2)*r2 + r.powi(2)*r2.powi(2)*lambda.powi(2)).recip() - 16.0*dr3.powi(2)*h2.powi(2)*(h2*r.powi(2) + lambda*r.powi(2)*r2).recip() - 4.0*dr3.powi(2)*h2*r.powi(-2) + 8.0*dr3*dr6*h2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() - 8.0*dr3*dr6*h2*(h2 + lambda*r2).recip() + 16.0*dr3*lambda*h2.powi(2)*(r*h2.powi(2) + 2.0*h2*lambda*r*r2 + r*r2.powi(2)*lambda.powi(2)).recip() - 16.0*dr3*h2*lambda*(h2*r + lambda*r*r2).recip() + 32.0*PI*dr5.powi(2)*h2*rlm1.powi(2) + 64.0*PI*dr5*h2*l*phior*r.recip()*rlm1 + 2.0*dr6.powi(2)*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*dr6*h2*lambda*r*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*dr_u6*q1*h2*r.recip()*alpha.recip() - 4.0*dz2.powi(2)*alpha2.recip()*h2.powi(2) - 8.0*dz3.powi(2)*lambda*h2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*dz3.powi(2)*h2*lambda*(h2 + lambda*r2).recip() + 8.0*dz3*dz6*h2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() - 8.0*dz3*dz6*h2*(h2 + lambda*r2).recip() + 2.0*dz6.powi(2)*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*h2*lambda.powi(2)/(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)) + 16.0*PI*h2*lambda*m2*phi2, -dr6 + 4.0*dr3*lambda + 2.0*lambda*r.recip() - 4.0*dr1*h2*r.powi(-2) - 4.0*dr3*h2*r.powi(-2) - 8.0*dr3*h2.powi(2)*(h2*r.powi(2) + lambda*r.powi(2)*r2).recip() - 4.0*dr6*h2*(h2 + lambda*r2).recip() - 8.0*h2*lambda/(h2*r + lambda*r*r2), dz6 - 4.0*dz6*h2*(h2 + lambda*r2).recip() + 8.0*dz3*h2*lambda*(h2 + lambda*r2).recip(), 2.0*lambda, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 32.0*PI*dr5*h2*l*r.recip()*rlm1.powi(2) + 32.0*PI*dr5*l*lambda*r.recip()*r2*rlm1.powi(2) + 16.0*PI*h2*lambda*m2*phi*rl + 16.0*PI*m2*phi*r2*rl*lambda.powi(2), 32.0*PI*dr5*h2*rlm1.powi(2) + 32.0*PI*dr5*lambda*r2*rlm1.powi(2) + 32.0*PI*h2*l*phior*r.recip()*rlm1 + 32.0*PI*l*lambda*phior*r.recip()*r2*rlm1, 0.0, 0.0, 0.0, 2.0*dr1.powi(2) + 2.0*dr3.powi(2) + 2.0*drr1 + 2.0*drr3 - 2.0*dr1*r.recip() + 2.0*dr3*r.recip() - 8.0*lambda/(h2 + lambda*r2) - 8.0*dr3*h2*(h2*r + lambda*r*r2).recip() - 4.0*dr6*r*(h2 + lambda*r2).recip() + dr6.powi(2)*r2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*dz3.powi(2)*h2*(h2 + lambda*r2).recip() + dz6.powi(2)*r2.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*r2*lambda.powi(2)*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 16.0*PI*dr5.powi(2)*r2*rlm1.powi(2) + 8.0*PI*h2*m2*phi2 - dr2.powi(2)*h2*r2*alpha2.recip() + 4.0*dr3.powi(2)*r2*h2.powi(2)*(r.powi(2)*h2.powi(2) + 2.0*h2*lambda*r.powi(2)*r2 + r.powi(2)*r2.powi(2)*lambda.powi(2)).recip() + 16.0*PI*lambda*m2*phi2*r2 + 4.0*dr3*dr6*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 8.0*dr3*h2*lambda*r2*(r*h2.powi(2) + 2.0*h2*lambda*r*r2 + r*r2.powi(2)*lambda.powi(2)).recip() + 4.0*dr6*lambda*r*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 4.0*dz3*dz6*h2*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() - 4.0*dz3.powi(2)*h2*lambda*r2*(h2.powi(2) + 2.0*h2*lambda*r2 + r2.powi(2)*lambda.powi(2)).recip() + 32.0*PI*dr5*l*phior*r.recip()*r2*rlm1, -dr1 - dr3 + 3.0*r.recip() - 4.0*dr3*h2*(h2 + lambda*r2).recip() - 2.0*dr6*r2*(h2 + lambda*r2).recip() - 4.0*lambda*r*(h2 + lambda*r2).recip(), dz1 + dz3 - 4.0*dz3*h2*(h2 + lambda*r2).recip() - 2.0*dz6*r2*(h2 + lambda*r2).recip(), 1.0, 1.0, 0.0],
+    ]
+}
+
+/// Structural nonzeros of [`jacobian_aux_physical`]: entry `[i][a]` is
+/// true iff `dR_i/d(aux_a)` is not identically zero.
+pub const AUX_STRUCTURE: [[bool; AUX_COLS]; GNUM] = [
+    [false, false],
+    [false, false],
+    [false, false],
+    [false, false],
+    [false, false],
+    [true, true],
+];
+
+/// Evaluate `dR_i/d(aux_a)` at one grid point, for the auxiliaries
+/// `aux = [Dr_u6, Dr_u7]` of [`residual_physical`]. No step factor,
+/// no rescale.
+#[must_use]
+pub fn jacobian_aux_physical(p: &JetPoint) -> [[f64; AUX_COLS]; GNUM] {
+    // Point-local inputs and derived locals
+    let u1 = p.u[0];
+    let u3 = p.u[2];
+    let r = p.rho;
+    let alpha = u1.exp();
+    let h = u3.exp();
+    let h2 = h * h;
+    let q1 = p.q1;
+    let q2 = p.q2;
+    [
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [2.0*q1*h2*r.recip()*alpha.recip(), q2*r.recip()],
     ]
 }

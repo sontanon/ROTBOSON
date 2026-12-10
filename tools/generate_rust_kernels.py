@@ -188,6 +188,8 @@ PHYSICAL_JACOBIAN_DECLS: list[ResDecl] = [
         + _arr_decls("Drr", "d_rho_rho", base=1)
         + _arr_decls("Dzz", "d_zz", base=1)
     ),
+    ("Dr_u6", "let dr_u6 = aux[0];", []),
+    ("Dr_u7", "let dr_u7 = aux[1];", []),
     ("r", "let r = p.rho;", []),
     ("r2", "let r2 = r * r;", ["r"]),
     ("l", "let l = p.l;", []),
@@ -254,6 +256,10 @@ _HEADER = """\
 //!   `dR_i/dw` with no `dw/dxi` factor).  `JACOBIAN_STRUCTURE` is the
 //!   SymPy-structural nonzero pattern of `jacobian_physical`, and
 //!   `JET_COMPONENTS` names the five jet components in that column order.
+//!   Both take the regularization auxiliaries `aux = [Dr_u6, Dr_u7]` as
+//!   inputs; `jacobian_aux_physical` gives `dR_i/d(aux)` (the lambda row
+//!   only, `AUX_STRUCTURE`), which the assembly multiplies by the exact
+//!   derivative of its `order + 2` auxiliary chain.
 //!   The assembly (`rbs-elliptic::assembly`) scales the rows by the local
 //!   cell area and scatters the jet columns onto the stencil weights.
 //! * `residual_boundary` mirrors `rhs_bdry()`: Robin / exponential-decay
@@ -284,6 +290,10 @@ def emit_kernels_rs() -> str:
     phys_jac_decls = referenced_closure(
         [e for row in jac_phys for e in row], PHYSICAL_JACOBIAN_DECLS
     )
+    jac_aux = ss.physical_aux_jacobian()
+    aux_jac_decls = referenced_closure([e for row in jac_aux for e in row], PHYSICAL_JACOBIAN_DECLS)
+    aux_jac_strs = [["0.0" if e == 0 else rust_float_expr(e) for e in row] for row in jac_aux]
+    aux_structure_strs = [["false" if e == 0 else "true" for e in row] for row in jac_aux]
     phys_jac_strs: list[list[str]] = []
     jac_structure_strs: list[list[str]] = []
     for row in jac_phys:
@@ -311,6 +321,11 @@ pub const GNUM: usize = 6;
 /// Jacobian columns: the five [`JET_COMPONENTS`] of each of the `GNUM`
 /// fields, plus omega.
 pub const JAC_COLS: usize = GNUM * JET_COMPONENTS.len() + 1;
+
+/// Regularization auxiliaries `[Dr_u6, Dr_u7]` taken by
+/// [`residual_physical`] and [`jacobian_physical`], and the columns of
+/// [`jacobian_aux_physical`].
+pub const AUX_COLS: usize = 2;
 """
     )
     parts.append(
@@ -435,9 +450,11 @@ pub fn residual_boundary(p: &BoundaryPoint) -> [f64; 6] {
         "/// `dR_i/d(jet_k)` of field `g` for",
         "/// `k in [value, d_rho, d_z, d_rho_rho, d_zz]`, and column `30` is",
         "/// `dR_i/dw` (not pre-multiplied by `dw/dxi`). There is no step",
-        "/// factor and no rescale.",
+        "/// factor and no rescale. `aux` is `[Dr_u6, Dr_u7]` as in",
+        "/// [`residual_physical`]; it is held fixed here (its own dependence",
+        "/// on the grid values goes through [`jacobian_aux_physical`]).",
         "#[must_use]",
-        "pub fn jacobian_physical(p: &JetPoint) -> [[f64; JAC_COLS]; GNUM] {",
+        "pub fn jacobian_physical(p: &JetPoint, aux: [f64; AUX_COLS]) -> [[f64; JAC_COLS]; GNUM] {",
         _emit_decl_block(phys_jac_decls, "Point-local inputs and derived locals"),
         "    [",
     ]
@@ -445,6 +462,28 @@ pub fn residual_boundary(p: &BoundaryPoint) -> [f64; 6] {
         phys_jac_body.append("        [" + ", ".join(row) + "],")
     phys_jac_body += ["    ]", "}"]
     parts.append("\n".join(phys_jac_body))
+    aux_consts = [
+        "/// Structural nonzeros of [`jacobian_aux_physical`]: entry `[i][a]` is",
+        "/// true iff `dR_i/d(aux_a)` is not identically zero.",
+        "pub const AUX_STRUCTURE: [[bool; AUX_COLS]; GNUM] = [",
+    ]
+    for row in aux_structure_strs:
+        aux_consts.append("    [" + ", ".join(row) + "],")
+    aux_consts.append("];")
+    parts.append("\n".join(aux_consts))
+    aux_jac_body = [
+        "/// Evaluate `dR_i/d(aux_a)` at one grid point, for the auxiliaries",
+        "/// `aux = [Dr_u6, Dr_u7]` of [`residual_physical`]. No step factor,",
+        "/// no rescale.",
+        "#[must_use]",
+        "pub fn jacobian_aux_physical(p: &JetPoint) -> [[f64; AUX_COLS]; GNUM] {",
+        _emit_decl_block(aux_jac_decls, "Point-local inputs and derived locals"),
+        "    [",
+    ]
+    for row in aux_jac_strs:
+        aux_jac_body.append("        [" + ", ".join(row) + "],")
+    aux_jac_body += ["    ]", "}"]
+    parts.append("\n".join(aux_jac_body))
     return "\n\n".join(parts) + "\n"
 
 
@@ -465,8 +504,8 @@ def emit_mod_rs() -> str:
 pub mod kernels;
 
 pub use kernels::{
-    jacobian_physical, residual_boundary, residual_physical, BoundaryPoint, JetPoint, GNUM,
-    JAC_COLS, JACOBIAN_STRUCTURE, JET_COMPONENTS,
+    jacobian_aux_physical, jacobian_physical, residual_boundary, residual_physical, BoundaryPoint,
+    JetPoint, AUX_COLS, AUX_STRUCTURE, GNUM, JAC_COLS, JACOBIAN_STRUCTURE, JET_COMPONENTS,
 };
 """
 
@@ -561,16 +600,25 @@ def _physical_residual_reference() -> tuple[list[sp.Symbol], Callable[..., list[
 
 
 def _physical_jacobian_reference() -> tuple[list[sp.Symbol], Callable[..., list[list[float]]]]:
-    """Lambdified 6x31 physical-jet Jacobian over the JetPoint inputs."""
+    """Lambdified 6x33 Jacobian over the JetPoint inputs and the auxiliaries.
+
+    Columns 0..31 are `jacobian_physical` (the jet, then omega); columns
+    31 and 32 are `jacobian_aux_physical` (`dR_i/d(Dr_u6, Dr_u7)`).
+    """
     u = _in_symbols([f"u{k}" for k in range(1, 7)])
     d_rho = _in_symbols([f"drho{k}" for k in range(1, 7)])
     d_z = _in_symbols([f"dz{k}" for k in range(1, 7)])
     d_rho_rho = _in_symbols([f"drhorho{k}" for k in range(1, 7)])
     d_zz = _in_symbols([f"dzz{k}" for k in range(1, 7)])
+    aux = _in_symbols(["aux0", "aux1"])
     rho, l, m, w, q1, q2 = _in_symbols(["rho", "l", "m", "w", "q1", "q2"])
-    args = [*u, *d_rho, *d_z, *d_rho_rho, *d_zz, rho, l, m, w, q1, q2]
+    args = [*u, *d_rho, *d_z, *d_rho_rho, *d_zz, *aux, rho, l, m, w, q1, q2]
 
-    jac_phys = ss.physical_jacobian()
+    # The jet columns, then the two auxiliary columns, per row.
+    jac_phys = [
+        jet + aux_row
+        for jet, aux_row in zip(ss.physical_jacobian(), ss.physical_aux_jacobian(), strict=True)
+    ]
     # Definitions mirroring the emitted Rust declaration block.
     r_ = rho
     rlm1 = r_ ** (l - 1)
@@ -584,6 +632,7 @@ def _physical_jacobian_reference() -> tuple[list[sp.Symbol], Callable[..., list[
         "m2": m * m,
         "w": w,
         "l": l,
+        "alpha": alpha,
         "alpha2": alpha * alpha,
         "h2": h * h,
         "a2": a * a,
@@ -598,6 +647,8 @@ def _physical_jacobian_reference() -> tuple[list[sp.Symbol], Callable[..., list[
         "phi2or2": phior * phior,
         "Q1": q1,
         "Q2": q2,
+        "Dr_u6": aux[0],
+        "Dr_u7": aux[1],
     }
     subs.update({f"Dr{k}": d_rho[k - 1] for k in range(1, 7)})
     subs.update({f"Dz{k}": d_z[k - 1] for k in range(1, 7)})
@@ -660,6 +711,10 @@ def emit_fixture() -> str:
     stays the same.
     """
     rng = random.Random(SEED)
+    # The Jacobian's auxiliary inputs (NR-24) come from their own stream,
+    # so the draws of the main stream, and every older fixture value, stay
+    # the same.
+    aux_rng = random.Random(SEED + 1)
     ls = [1.0, 2.0, 3.0, 4.0]
     _pr_args, phys_res_fn = _physical_residual_reference()
     _pj_args, phys_jac_fn = _physical_jacobian_reference()
@@ -702,7 +757,7 @@ def emit_fixture() -> str:
 
     # --- physical Jacobian states: step-scaled draws divided back by
     # the steps (the stream of the removed step-scaled section) ---
-    phys_jac_states: list[tuple[list[list[float]], list[float], list[float]]] = []
+    phys_jac_states: list[tuple[list[list[float]], list[float], list[float], list[float]]] = []
     while len(phys_jac_states) < N_JACOBIAN:
         u = [rng.uniform(-0.8, 0.8) for _ in range(6)]
         dru = [rng.uniform(-1.0, 1.0) for _ in range(6)]
@@ -722,11 +777,18 @@ def emit_fixture() -> str:
         d_rho_rho = [v / (dr * dr) for v in drru]
         d_zz = [v / (dz * dz) for v in dzzu]
         rho = ri * dr
-        mat = phys_jac_fn(*u, *d_rho, *d_z, *d_rho_rho, *d_zz, rho, ell, mass, omega, q1, q2)
-        expect = [float(v) for row in mat for v in row]
-        if _finite(expect):
+        aux = [aux_rng.uniform(-1.0, 1.0) for _ in range(2)]
+        mat = phys_jac_fn(*u, *d_rho, *d_z, *d_rho_rho, *d_zz, *aux, rho, ell, mass, omega, q1, q2)
+        expect = [float(v) for row in mat for v in row[:31]]
+        expect_aux = [float(v) for row in mat for v in row[31:]]
+        if _finite(expect) and _finite(expect_aux):
             phys_jac_states.append(
-                ([u, d_rho, d_z, d_rho_rho, d_zz], [rho, ell, mass, omega, q1, q2], expect)
+                (
+                    [u, d_rho, d_z, d_rho_rho, d_zz, aux],
+                    [rho, ell, mass, omega, q1, q2],
+                    expect,
+                    expect_aux,
+                )
             )
 
     # --- boundary states ---
@@ -774,12 +836,15 @@ def emit_fixture() -> str:
         lines.append("expect " + _fmt(expect))
 
     lines.append(f"jacobian_physical {len(phys_jac_states)}")
-    for arrays, scalars, expect in phys_jac_states:
-        for key, chunk in zip(["u", "d_rho", "d_z", "d_rho_rho", "d_zz"], arrays, strict=True):
+    for arrays, scalars, expect, expect_aux in phys_jac_states:
+        for key, chunk in zip(
+            ["u", "d_rho", "d_z", "d_rho_rho", "d_zz", "aux"], arrays, strict=True
+        ):
             lines.append(f"{key} " + _fmt(chunk))
         for key, v in zip(["rho", "l", "m", "w", "q1", "q2"], scalars, strict=True):
             lines.append(f"{key} {v!r}")
         lines.append("expect " + _fmt(expect))
+        lines.append("expect_aux " + _fmt(expect_aux))
 
     return "\n".join(lines) + "\n"
 

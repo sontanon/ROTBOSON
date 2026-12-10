@@ -34,27 +34,125 @@
 //! and scatter per emitted stencil point the transpose of the physical-jet
 //! chain rule (the `_emit_csr` rule of `tools/generate_kernels.py`, with
 //! the physical weights of `rbs_core::stencil::Stencils`), plus the omega
-//! column `dw/dxi * dF/dw`. Boundary rows are the direct
+//! column `dw/dxi * dF/dw`. The lambda rows add the exact derivative of
+//! the `order + 2` regularization chain (NR-24, see
+//! [`RegularizationChain`]), so J is the derivative of F in every row; the
+//! C folds that chain at order `p` instead, so J differs from the C oracle
+//! in the lambda rows only. Boundary rows are the direct
 //! Robin/decay formulas of `src/csr_robin.c` / `src/csr_exp_decay.c`; ghost
 //! rows are the symmetry conditions of `src/csr_symmetry.c`; the closing
 //! row is the omega constraint of `src/csr_omega_constraint.c`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use rbs_core::derivative::{DerivativeError, Derivatives, Direction, JetComponent, Jets};
+use rbs_core::derivative::{mirror, DerivativeError, Derivatives, Direction, JetComponent, Jets};
 use rbs_core::field::{Field, FieldError, FieldSet, Parities, Parity};
 use rbs_core::mesh::{Axis, Grid2d, GridError, Map as CoreMap};
 use rbs_core::stencil::{Derivative, Order, Stencil1d, StencilError, Stencils};
 use rbs_linalg::CsrMatrix;
 
 use crate::generated::kernels::{
-    jacobian_physical, residual_boundary, residual_physical, BoundaryPoint, JetPoint, GNUM,
-    JACOBIAN_STRUCTURE, JAC_COLS,
+    jacobian_aux_physical, jacobian_physical, residual_boundary, residual_physical, BoundaryPoint,
+    JetPoint, AUX_COLS, AUX_STRUCTURE, GNUM, JACOBIAN_STRUCTURE, JAC_COLS,
 };
 
 /// The C driver's residual sign convention (`rescale = -1` from
 /// `src/main.c`).
 pub const DRIVER_RESCALE: f64 = -1.0;
+
+/// One regularization auxiliary of the lambda equation:
+/// `aux = factor * exp(exponent * L) * d_rho(L) / rho` for the source
+/// field `L`, whose `order + 2` radial derivative the residual kernel
+/// takes as `Dr_u6` / `Dr_u7` (the `REGULARIZATION_AUXILIARIES` block of
+/// `src/rhs.c`).
+#[derive(Debug, Clone, Copy)]
+struct Auxiliary {
+    /// The source field `L` (a log-field).
+    field: Field,
+    /// The constant factor in front.
+    factor: f64,
+    /// The exponent of `exp(exponent * L)`.
+    exponent: f64,
+}
+
+/// The two auxiliaries, in the kernels' `aux` order: `u6 = alpha *
+/// Dr(log alpha) / r` and `u7 = 2 H * Dr(log h) / r` with `H = h^2`.
+const AUXILIARIES: [Auxiliary; AUX_COLS] = [
+    Auxiliary {
+        field: Field::LogAlpha,
+        factor: 1.0,
+        exponent: 1.0,
+    },
+    Auxiliary {
+        field: Field::LogH,
+        factor: 2.0,
+        exponent: 2.0,
+    },
+];
+
+/// The parity of an auxiliary as a grid function: even in both
+/// directions (an odd derivative times the odd `1/r`).
+const AUX_PARITIES: Parities = Parities {
+    rho: Parity::Even,
+    z: Parity::Even,
+};
+
+/// Compute the regularization auxiliaries of `fields` into `aux` and
+/// their radial derivatives into `aux_d_rho` (both field-major,
+/// [`AUX_COLS`] grid functions): `order + 2` radial derivatives of the
+/// log-fields, rescaled into `Dr(alpha)/r` and `Dr(H)/r`, then
+/// differentiated again at `order + 2` (the `REGULARIZATION_AUXILIARIES`
+/// block of `src/rhs.c`). Only the real cells of `aux` are written (the
+/// C loop covers the ghosts too); the derivative sweeps never read
+/// auxiliary ghosts. `scratch` is one grid function of workspace.
+///
+/// # Errors
+///
+/// The errors of [`Derivatives::derivative_into`].
+fn regularization_auxiliaries(
+    derivatives: &Derivatives,
+    fields: &FieldSet,
+    scratch: &mut [f64],
+    aux: &mut [f64],
+    aux_d_rho: &mut [f64],
+) -> Result<(), AssemblyError> {
+    let grid = derivatives.grid();
+    let dim = grid.dim();
+    let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
+    let raised = grid.order().accuracy().raised_by(2)?;
+    for (a, spec) in AUXILIARIES.iter().enumerate() {
+        derivatives.derivative_into(
+            Direction::Rho,
+            Derivative::First,
+            raised,
+            spec.field.parities(),
+            &fields[spec.field],
+            scratch,
+        )?;
+        let source = &fields[spec.field];
+        for i in g..nr {
+            let r = grid.rho().coordinate()[i];
+            for j in g..nz {
+                let idx = grid.idx(i, j);
+                // factor * exp(exponent * L) * Dr(L) / r, in the C's
+                // association order (bit-identical to it).
+                aux[a * dim + idx] =
+                    scratch[idx] * spec.factor * (spec.exponent * source[idx]).exp() / r;
+            }
+        }
+    }
+    for a in 0..AUX_COLS {
+        derivatives.derivative_into(
+            Direction::Rho,
+            Derivative::First,
+            raised,
+            AUX_PARITIES,
+            &aux[a * dim..(a + 1) * dim],
+            &mut aux_d_rho[a * dim..(a + 1) * dim],
+        )?;
+    }
+    Ok(())
+}
 
 /// Physical + discretization parameters of one elliptic solve.
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +324,18 @@ impl Assembler {
         }
     }
 
+    /// Fill `self.aux` and `self.aux_d_rho` from `fields` (see
+    /// [`regularization_auxiliaries`]). Uses `self.scratch`.
+    fn auxiliaries_into(&mut self, fields: &FieldSet) -> Result<(), AssemblyError> {
+        regularization_auxiliaries(
+            &self.derivatives,
+            fields,
+            &mut self.scratch,
+            &mut self.aux,
+            &mut self.aux_d_rho,
+        )
+    }
+
     /// Assemble the residual of `fields` into `f` (field-major, length
     /// `GNUM * dim + 1`, the omega slot last), using the physical jets
     /// on the real cells, the `order + 2` auxiliaries for the lambda
@@ -253,67 +363,12 @@ impl Assembler {
         }
         self.derivatives.jets_into(fields, &mut self.jets)?;
 
+        self.auxiliaries_into(fields)?;
         let (nr, nz, g) = (
             self.grid.nr_total(),
             self.grid.nz_total(),
             self.grid.ghost(),
         );
-        let raised = self.grid.order().accuracy().raised_by(2)?;
-
-        // Regularization auxiliaries: order + 2 radial derivatives of
-        // log(alpha) and log(h), rescaled into Dr(alpha)/r and Dr(H)/r
-        // (the `REGULARIZATION_AUXILIARIES` block of `src/rhs.c`). Only
-        // the real cells are rescaled (the C loop covers the ghosts
-        // too); the derivative sweeps never read auxiliary ghosts.
-        self.derivatives.derivative_into(
-            Direction::Rho,
-            Derivative::First,
-            raised,
-            Field::LogAlpha.parities(),
-            &fields[Field::LogAlpha],
-            &mut self.scratch,
-        )?;
-        for i in g..nr {
-            let r = self.grid.rho().coordinate()[i];
-            for j in g..nz {
-                let idx = self.grid.idx(i, j);
-                // u6 = alpha * (Dr(log alpha) / r).
-                self.aux[idx] = self.scratch[idx] * fields[Field::LogAlpha][idx].exp() / r;
-            }
-        }
-        self.derivatives.derivative_into(
-            Direction::Rho,
-            Derivative::First,
-            raised,
-            Field::LogH.parities(),
-            &fields[Field::LogH],
-            &mut self.scratch,
-        )?;
-        for i in g..nr {
-            let r = self.grid.rho().coordinate()[i];
-            for j in g..nz {
-                let idx = self.grid.idx(i, j);
-                // u7 = 2H * (Dr(log h) / r).
-                self.aux[dim + idx] =
-                    self.scratch[idx] * 2.0 * (2.0 * fields[Field::LogH][idx]).exp() / r;
-            }
-        }
-        // The auxiliary as a function is even (odd derivative times the
-        // odd `1/r`), hence the even/even input parity.
-        let aux_parities = Parities {
-            rho: Parity::Even,
-            z: Parity::Even,
-        };
-        for k in 0..2 {
-            self.derivatives.derivative_into(
-                Direction::Rho,
-                Derivative::First,
-                raised,
-                aux_parities,
-                &self.aux[k * dim..(k + 1) * dim],
-                &mut self.aux_d_rho[k * dim..(k + 1) * dim],
-            )?;
-        }
 
         let w = params.omega();
 
@@ -366,15 +421,17 @@ impl Assembler {
 
     /// Assemble the Jacobian values for `fields` into `vals` (parallel
     /// to `pattern.col_inds`), the port of `csr_gen_jacobian`:
-    /// physical jets through [`jacobian_physical`], the analytic
-    /// order-`p` lambda chain folded by that kernel (so the lambda
-    /// rows stay C-like -- making them exact is NR-24), the transpose
-    /// chain rule onto the `Stencils` weights, and the C boundary rows.
+    /// physical jets through [`jacobian_physical`], the transpose
+    /// chain rule onto the `Stencils` weights, the exact derivative of
+    /// the lambda rows' `order + 2` regularization chain
+    /// ([`RegularizationChain`], NR-24: the C folds that chain at order
+    /// `p`, so the lambda rows differ from the C oracle by design), and
+    /// the C boundary rows.
     /// The Jacobian carries no [`DRIVER_RESCALE`] (the residual does);
     /// the omega column is scaled by `dw/dxi` exactly once. Ghost
     /// columns and Sym rows are kept exactly as the C emits them (owner
     /// decision 2026-12-09); the generic fold only redirects virtual
-    /// indices `m < 0`, which no order-4 stencil reaches.
+    /// indices `m < 0`, which only the `order + 2` chain reaches.
     ///
     /// # Errors
     ///
@@ -433,6 +490,9 @@ impl Assembler {
             });
         }
         self.derivatives.jets_into(fields, &mut self.jets)?;
+        // The lambda rows need the auxiliaries and their derivatives (this
+        // uses `self.scratch`, so it comes before the psi copy below).
+        self.auxiliaries_into(fields)?;
         // The decay rows sample psi directly along the boundary rules, which reach
         // the ghost cells near the symmetry edges: read a ghost-filled copy, so the
         // assembly contract (input ghosts are never read) holds here too.
@@ -463,7 +523,17 @@ impl Assembler {
                     cursor += 2;
                 }
                 RowKind::Stencil { class } => {
-                    self.stencil_row_values(pattern, class, gnum, i, j, params, vals, &mut cursor);
+                    self.stencil_row_values(
+                        pattern,
+                        fields,
+                        class,
+                        gnum,
+                        i,
+                        j,
+                        params,
+                        vals,
+                        &mut cursor,
+                    );
                 }
                 RowKind::ZBoundary { .. }
                 | RowKind::RBoundary { .. }
@@ -505,11 +575,16 @@ impl Assembler {
 
     /// Write one stencil row's values at `(i, j)`: the transpose of
     /// the residual's jet gather, scattering each emitted stencil
-    /// point's scaled partials through its merged weights.
+    /// point's scaled partials through its merged weights. Rows whose
+    /// residual takes the regularization auxiliaries (the lambda rows)
+    /// add the exact derivative of the `order + 2` chain
+    /// ([`RegularizationChain`]); `self.aux` and `self.aux_d_rho` must
+    /// hold the auxiliaries of `fields`.
     #[allow(clippy::too_many_arguments)]
     fn stencil_row_values(
         &self,
         pattern: &JacobianPattern,
+        fields: &FieldSet,
         class: StencilClass,
         gnum: usize,
         i: usize,
@@ -525,7 +600,8 @@ impl Assembler {
         let h_z = self.grid.z().step();
         let idx = self.grid.idx(i, j);
         let point = self.jet_point(idx, i, params, params.omega());
-        let jac = jacobian_physical(&point);
+        let aux_at = [self.aux_d_rho[idx], self.aux_d_rho[dim + idx]];
+        let jac = jacobian_physical(&point, aux_at);
         // Per source field, the scaled partials `D_k`: the
         // transpose of `u_rho = iota * h^-1 * sum w1 u` and
         // `u_rhorho = iota^2 * h^-2 * sum w2 u - kappa *
@@ -554,7 +630,7 @@ impl Assembler {
             scaled[g][4] = a_zz * (jac[gnum][base + 4] * iota_z_sq);
         }
         let omega_scale = area * params.dw_dxi();
-        for merged in merged_emits(&pattern.emits, class, gnum, i, j, nz, ghost, dim) {
+        let jet_value = |merged: &MergedEmit| {
             let g = merged.col / dim;
             let mut v = 0.0;
             for k in 0..5 {
@@ -562,8 +638,45 @@ impl Assembler {
                     v += merged.w[k] * scaled[g][k];
                 }
             }
-            vals[*cursor] = v;
-            *cursor += 1;
+            v
+        };
+        let emits = merged_emits(&pattern.emits, class, gnum, i, j, nz, ghost, dim);
+        if has_auxiliaries(gnum) {
+            // The jet entries, then the chain terms, merged by column.
+            let mut row: BTreeMap<usize, f64> =
+                emits.iter().map(|m| (m.col, jet_value(m))).collect();
+            let jac_aux = jacobian_aux_physical(&point);
+            for (a, aux) in AUXILIARIES.iter().enumerate() {
+                if !AUX_STRUCTURE[gnum][a] {
+                    continue;
+                }
+                let coefficient = area * jac_aux[gnum][a];
+                let base = aux.field.index() * dim;
+                pattern.chain.row_partials(
+                    &self.grid,
+                    a,
+                    i,
+                    j,
+                    &fields[aux.field],
+                    &self.aux[a * dim..(a + 1) * dim],
+                    |n, partial| {
+                        *row.entry(base + n * nz + j).or_default() += coefficient * partial;
+                    },
+                );
+            }
+            for (col, v) in row {
+                debug_assert_eq!(
+                    pattern.col_inds[*cursor], col,
+                    "lambda-row values out of step with the pattern"
+                );
+                vals[*cursor] = v;
+                *cursor += 1;
+            }
+        } else {
+            for merged in &emits {
+                vals[*cursor] = jet_value(merged);
+                *cursor += 1;
+            }
         }
         if JACOBIAN_STRUCTURE[gnum][JAC_COLS - 1] {
             vals[*cursor] = omega_scale * jac[gnum][JAC_COLS - 1];
@@ -665,6 +778,19 @@ pub fn nnz_jacobian_4th(nr_interior: usize, nz_interior: usize) -> usize {
         + 1
 }
 
+/// The extra nonzeros of the exact lambda rows (NR-24) over the C
+/// count [`nnz_jacobian_4th`]: the `order + 2` regularization chain
+/// reaches `log(alpha)` and `log(h)` at radial offsets up to `±6` (two
+/// composed 7-point stencils), where the order-4 jet reaches `±2`.
+/// Each of the `nz_interior + 1` stencil rows along z adds the same
+/// radial count, `16` per bulk row and fewer near the axis (mirror
+/// merges) and the outer edge (closures): `16 (nr_interior + 1) − 46`
+/// in total. Valid for `nr_interior >= 6`, the smallest order-4 grid.
+#[must_use]
+pub fn nnz_regularization_chain_4th(nr_interior: usize, nz_interior: usize) -> usize {
+    (nz_interior + 1) * (16 * (nr_interior + 1) - 46)
+}
+
 /// One emitted Jacobian entry of an interior-family row: the source
 /// field, the stencil offset, and the merged physical-jet weights
 /// (the `_emit_csr` rule: the entry exists iff some subtype weight and
@@ -726,6 +852,116 @@ fn column_index(m: isize, ghost: usize, parity: Parity) -> (usize, f64) {
     } else {
         let mirror = 2 * ghost as isize - 1 - m;
         (mirror as usize, parity.sign())
+    }
+}
+
+/// The exact Jacobian of the regularization chain along one radial
+/// line (NR-24). For an auxiliary with source field `L`, the residual
+/// computes, at a real cell `i` (computational step `h`, `iota = 1/R'`),
+///
+/// ```text
+/// A(i)   = iota_i / h * sum_s  w_s * aux(mirror(i + s))       (outer, order + 2)
+/// aux(k) = factor * exp(exponent * L(k)) / rho_k * D(k)
+/// D(k)   = iota_k / h * sum_t  w_t * L(mirror(k + t))         (inner, order + 2)
+/// ```
+///
+/// so `dA(i)/dL(n)` has two parts per outer cell `k`: the exponential
+/// (`exponent * aux(k)` at `n = k`) and the inner stencil
+/// (`factor * exp(exponent * L(k)) / rho_k * iota_k / h * w_t`). The
+/// auxiliary is not an unknown, so the outer indices fold onto real
+/// cells by the full mirror rule (its ghosts are never stored). The
+/// inner indices are columns of `L`: ghost columns are kept, like every
+/// other stencil row, and only virtual indices `m < 0` fold, through
+/// [`column_index`] (owner decision 2026-12-09). The weights are the
+/// [`Derivatives::first_raised`] stencils, the ones the residual uses.
+#[derive(Debug, Clone)]
+struct RegularizationChain {
+    /// `outer[i]`: the real cells `k` the outer derivative at row `i`
+    /// reads, with the merged, signed stencil weights (empty for ghost
+    /// rows).
+    outer: Vec<Vec<(usize, f64)>>,
+    /// `inner[a][k]`: for auxiliary `a`, the columns `n` (radial index)
+    /// the inner derivative at cell `k` reads, with merged, signed
+    /// weights.
+    inner: [Vec<Vec<(usize, f64)>>; AUX_COLS],
+}
+
+impl RegularizationChain {
+    /// Build the chain rows for a radial axis of `n_total` cells with
+    /// `ghost` ghost cells, from the `order + 2` first-derivative `rules`.
+    fn new(rules: &Stencils, n_total: usize, ghost: usize) -> Self {
+        // Merge the points of one stencil row that land on the same index.
+        let merged_row = |row: usize, fold: &dyn Fn(isize) -> (usize, f64)| {
+            let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
+            for (offset, weight) in rules.rule_for_row(row, n_total).iter() {
+                let (index, sign) = fold(row as isize + offset as isize);
+                *merged.entry(index).or_default() += sign * weight;
+            }
+            merged
+                .into_iter()
+                .filter(|&(_, weight)| weight != 0.0)
+                .collect::<Vec<_>>()
+        };
+        let rows = |fold: &dyn Fn(isize) -> (usize, f64)| {
+            (0..n_total)
+                .map(|row| {
+                    if row < ghost {
+                        Vec::new()
+                    } else {
+                        merged_row(row, fold)
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let outer = rows(&|m| mirror(m, ghost, AUX_PARITIES.rho));
+        let inner = AUXILIARIES.map(|aux| {
+            let parity = aux.field.parities().rho;
+            rows(&|m| column_index(m, ghost, parity))
+        });
+        Self { outer, inner }
+    }
+
+    /// The radial indices `n` of the columns of auxiliary `a`'s source
+    /// field that row `i` reaches, in no particular order (with
+    /// repeats).
+    fn columns(&self, a: usize, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.outer[i].iter().flat_map(move |&(k, _)| {
+            std::iter::once(k).chain(self.inner[a][k].iter().map(|&(n, _)| n))
+        })
+    }
+
+    /// Call `add(n, value)` with the partials `dA(i, j)/dL(n, j)` of
+    /// auxiliary `a`'s radial derivative at `(i, j)` with respect to its
+    /// source field, one call per chain term (a column `n` may be named
+    /// more than once; the caller sums). `source` is the source field,
+    /// `aux` the auxiliary itself (both full grid functions).
+    #[allow(clippy::too_many_arguments)]
+    fn row_partials(
+        &self,
+        grid: &Grid2d,
+        a: usize,
+        i: usize,
+        j: usize,
+        source: &[f64],
+        aux: &[f64],
+        mut add: impl FnMut(usize, f64),
+    ) {
+        let spec = AUXILIARIES[a];
+        let h = grid.rho().step();
+        let iota = grid.rho().inv_jacobian();
+        let rho = grid.rho().coordinate();
+        for &(k, w_outer) in &self.outer[i] {
+            let outer = w_outer * iota[i] / h;
+            let cell = grid.idx(k, j);
+            // Through exp(exponent * L(k)).
+            add(k, outer * spec.exponent * aux[cell]);
+            // Through the inner derivative D(k).
+            let lead =
+                outer * spec.factor * (spec.exponent * source[cell]).exp() / rho[k] * iota[k] / h;
+            for &(n, w_inner) in &self.inner[a][k] {
+                add(n, lead * w_inner);
+            }
+        }
     }
 }
 
@@ -963,6 +1199,8 @@ pub struct JacobianPattern {
     /// The first-derivative stencils the boundary-row weights are
     /// sourced from (the pattern's one stencil source).
     first_stencils: Stencils,
+    /// The `order + 2` regularization chain of the lambda rows.
+    chain: RegularizationChain,
     /// Radial points, ghosts included.
     nr_total: usize,
     /// Axial points, ghosts included.
@@ -990,12 +1228,17 @@ impl JacobianPattern {
         }
         let first = Stencils::for_order(Derivative::First, Order::Four)?;
         let second = Stencils::for_order(Derivative::Second, Order::Four)?;
+        // The chain's weights are the residual's own `order + 2` table.
+        let derivatives = Derivatives::new(grid)?;
+        let chain =
+            RegularizationChain::new(derivatives.first_raised(), grid.nr_total(), grid.ghost());
         build_pattern(
             grid.nr_total(),
             grid.nz_total(),
             grid.ghost(),
             &first,
             &second,
+            chain,
             params,
         )
     }
@@ -1017,6 +1260,7 @@ fn build_pattern(
     ghost: usize,
     first: &Stencils,
     second: &Stencils,
+    chain: RegularizationChain,
     params: &ProblemParams,
 ) -> Result<JacobianPattern, AssemblyError> {
     let dim = nr_total * nz_total;
@@ -1038,7 +1282,9 @@ fn build_pattern(
                 let idx = i * nz_total + j;
                 let row = base + idx;
                 let kind = classify(nr_total, nz_total, ghost, gnum, i, j);
-                let cols = row_columns(&emits, kind, gnum, i, j, dim, nz_total, ghost, w_idx);
+                let cols = row_columns(
+                    &emits, &chain, kind, gnum, i, j, dim, nz_total, ghost, w_idx,
+                );
                 plan.push(RowPlan { row, kind });
                 row_count[row] = cols.len();
                 col_inds.extend_from_slice(&cols);
@@ -1081,15 +1327,25 @@ fn build_pattern(
         plan,
         emits,
         first_stencils: first.clone(),
+        chain,
         nr_total,
         nz_total,
         ghost,
     })
 }
 
-/// The column list of one row, in the C emit order.
+/// Does residual row `gnum` take the regularization auxiliaries (the
+/// lambda row)?
+fn has_auxiliaries(gnum: usize) -> bool {
+    AUX_STRUCTURE[gnum].iter().any(|&takes| takes)
+}
+
+/// The column list of one row, in ascending column order (the C emit
+/// order, plus the lambda rows' `order + 2` chain columns).
+#[allow(clippy::too_many_arguments)]
 fn row_columns(
     emits: &StencilEmits,
+    chain: &RegularizationChain,
     kind: RowKind,
     gnum: usize,
     i: usize,
@@ -1103,10 +1359,21 @@ fn row_columns(
     match kind {
         RowKind::Sym { mirror, .. } => vec![base + i * nz_total + j, base + mirror],
         RowKind::Stencil { class } => {
-            let mut cols: Vec<usize> = merged_emits(emits, class, gnum, i, j, nz_total, ghost, dim)
-                .iter()
-                .map(|e| e.col)
-                .collect();
+            let jet_cols = merged_emits(emits, class, gnum, i, j, nz_total, ghost, dim)
+                .into_iter()
+                .map(|e| e.col);
+            let mut cols: Vec<usize> = if has_auxiliaries(gnum) {
+                let mut set: BTreeSet<usize> = jet_cols.collect();
+                for (a, aux) in AUXILIARIES.iter().enumerate() {
+                    if AUX_STRUCTURE[gnum][a] {
+                        let base = aux.field.index() * dim;
+                        set.extend(chain.columns(a, i).map(|n| base + n * nz_total + j));
+                    }
+                }
+                set.into_iter().collect()
+            } else {
+                jet_cols.collect()
+            };
             if JACOBIAN_STRUCTURE[gnum][JAC_COLS - 1] {
                 cols.push(w_idx);
             }
@@ -1609,7 +1876,7 @@ mod tests {
     /// oracle binary.
     #[test]
     fn jacobian_is_the_residual_derivative_on_symmetric_states() {
-        check_jacobian_fd_at_rich_state(false);
+        check_jacobian_fd_at_rich_state(false, false);
     }
 
     /// The same cross-check around a genuinely non-flat state: at the
@@ -1619,10 +1886,21 @@ mod tests {
     /// live in.
     #[test]
     fn jacobian_is_the_residual_derivative_at_a_nonflat_state() {
-        check_jacobian_fd_at_rich_state(true);
+        check_jacobian_fd_at_rich_state(true, false);
     }
 
-    fn check_jacobian_fd_at_rich_state(rich: bool) {
+    /// The same cross-check along a rough (white-noise, parity-even)
+    /// perturbation. Before NR-24 the lambda rows folded the
+    /// regularization chain at order `p` while the residual uses
+    /// `order + 2`, and a rough perturbation exposed that gap at O(1);
+    /// with the exact chain every row is the derivative of the residual
+    /// for any symmetric direction, smooth or not.
+    #[test]
+    fn jacobian_is_the_residual_derivative_along_rough_perturbations() {
+        check_jacobian_fd_at_rich_state(true, true);
+    }
+
+    fn check_jacobian_fd_at_rich_state(rich: bool, rough: bool) {
         let grid = uniform_grid(10);
         let params = smoke_params();
         let mut fields = smoke_fields(&grid);
@@ -1660,13 +1938,10 @@ mod tests {
             .jacobian(&fields, &params)
             .expect("jacobian assembly");
 
-        // A smooth, parity-even perturbation: random per-field amplitudes
-        // times low-frequency cosines.  Smoothness matters: the lambda
-        // equation's regularization chain enters the Jacobian folded at
-        // the PDE (4th) order while the residual evaluates it at
-        // order + 2 (src/rhs.c REGULARIZATION_AUXILIARIES), so J is the
-        // exact directional derivative only up to that O(h^4) design
-        // gap — white-noise perturbations would show it at O(1).
+        // A parity-even perturbation: random per-field amplitudes times
+        // low-frequency cosines, or (rough) white noise of the same
+        // size. J is the exact directional derivative along either
+        // (the lambda rows build the order + 2 chain, NR-24).
         let dim = grid.dim();
         let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
         let mut e = vec![0.0; GNUM * dim + 1];
@@ -1686,7 +1961,11 @@ mod tests {
                 let r = grid.rho().coordinate()[i];
                 for j in g..nz {
                     let z = grid.z().coordinate()[j];
-                    e[k * dim + grid.idx(i, j)] = amp * (wr * r).cos() * (wz * z).cos();
+                    e[k * dim + grid.idx(i, j)] = if rough {
+                        1e-3 * (2.0 * next() - 1.0)
+                    } else {
+                        amp * (wr * r).cos() * (wz * z).cos()
+                    };
                 }
             }
             // Mirror into ghosts: axis, equator (corner follows).
@@ -1721,10 +2000,11 @@ mod tests {
             .residual(&fields_minus, &params)
             .expect("residual assembly");
 
-        // Fields 0..=4: the assembled Jacobian must be the central
-        // difference to FD noise.  The lambda rows carry the
-        // regularization-chain order gap; they agree to the O(h^4)
-        // slack documented above.
+        // Every row: the assembled Jacobian must be the central
+        // difference to FD noise. The lambda rows are tracked
+        // separately only to report them (before NR-24 they carried
+        // the regularization-chain order gap: worst 3.9e-4 flat and
+        // 7.1e-4 rich, against a 1e-2 tolerance).
         let mut worst_plain = 0.0_f64;
         let mut worst_plain_row = 0usize;
         let mut worst_lambda = 0.0_f64;
@@ -1764,8 +2044,11 @@ mod tests {
         // Tolerances: at the flat ansatz the central difference runs at
         // FD noise (1e-6); at the rich state the residual is two
         // decades larger and the FD rounding floor rises to ~1e-4 — a
-        // real Jacobian bug shows up at O(1), not at either floor.
-        let (plain_tol, lambda_tol) = if rich { (5e-4, 1e-2) } else { (1e-6, 1e-2) };
+        // real Jacobian bug shows up at O(1), not at either floor. The
+        // lambda rows now share the plain rows' floors (measured worst,
+        // NR-24: 4.2e-8 flat, 6.6e-6 rich, 8.6e-8 rough; the rough
+        // perturbation showed the old order-p fold at 1.0).
+        let (plain_tol, lambda_tol) = if rich { (5e-4, 5e-4) } else { (1e-6, 1e-6) };
         assert!(
             worst_plain < plain_tol,
             "plain rows: worst relative deviation {worst_plain} at row {worst_plain_row}"
@@ -1884,6 +2167,106 @@ mod tests {
             JacobianPattern::new(&grid_6, &params),
             Err(AssemblyError::UnsupportedOrder(_))
         ));
+    }
+
+    /// The regularization chain's rows are the derivative of the
+    /// residual's own auxiliary pipeline ([`regularization_auxiliaries`])
+    /// at every grid order, 2 to 8 (the chain runs at 4 to 10): the axis
+    /// mirror merges, the virtual folds `m < 0`, the kept ghost columns
+    /// and the outer closures included. The assembler itself is order-4
+    /// only; this is the order-generic half of NR-24's FD acceptance.
+    #[test]
+    fn regularization_chain_is_the_derivative_at_every_order() {
+        for order in [Order::Two, Order::Four, Order::Six, Order::Eight] {
+            let grid = Grid2d::uniform(16, 12, 0.25, 0.25, order).unwrap();
+            let derivatives = Derivatives::new(&grid).unwrap();
+            let chain =
+                RegularizationChain::new(derivatives.first_raised(), grid.nr_total(), grid.ghost());
+            let (nr, nz, g, dim) = (grid.nr_total(), grid.nz_total(), grid.ghost(), grid.dim());
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f64 / (1u64 << 53) as f64
+            };
+            // A smooth, non-flat state and a rough perturbation, both
+            // parity-even with mirrored ghosts.
+            let mut fields = FieldSet::zeros(&grid);
+            let mut e = FieldSet::zeros(&grid);
+            for (k, field) in Field::ALL.into_iter().enumerate() {
+                for i in g..nr {
+                    let r = grid.rho().coordinate()[i];
+                    for j in g..nz {
+                        let z = grid.z().coordinate()[j];
+                        let idx = grid.idx(i, j);
+                        fields[field][idx] =
+                            0.1 * (k as f64 + 1.0) * (-0.1 * (r * r + z * z)).exp();
+                        e[field][idx] = 2.0 * next() - 1.0;
+                    }
+                }
+            }
+            fields.fill_ghosts(&grid).unwrap();
+            e.fill_ghosts(&grid).unwrap();
+
+            let run = |state: &FieldSet| {
+                let mut scratch = vec![0.0; dim];
+                let mut aux = vec![0.0; AUX_COLS * dim];
+                let mut aux_d_rho = vec![0.0; AUX_COLS * dim];
+                regularization_auxiliaries(
+                    &derivatives,
+                    state,
+                    &mut scratch,
+                    &mut aux,
+                    &mut aux_d_rho,
+                )
+                .unwrap();
+                (aux, aux_d_rho)
+            };
+            let (aux, _) = run(&fields);
+            let eps = 1e-6;
+            let shifted = |sign: f64| {
+                let mut state = fields.clone();
+                for (v, d) in state.as_mut_slice().iter_mut().zip(e.as_slice()) {
+                    *v += sign * eps * d;
+                }
+                run(&state).1
+            };
+            let (plus, minus) = (shifted(1.0), shifted(-1.0));
+
+            for (a, spec) in AUXILIARIES.iter().enumerate() {
+                let range = a * dim..(a + 1) * dim;
+                let fd: Vec<f64> = plus[range.clone()]
+                    .iter()
+                    .zip(&minus[range.clone()])
+                    .map(|(p, m)| (p - m) / (2.0 * eps))
+                    .collect();
+                let scale = fd.iter().fold(0.0_f64, |s, v| s.max(v.abs()));
+                let mut worst = 0.0_f64;
+                for i in g..nr {
+                    for j in g..nz {
+                        let mut product = 0.0;
+                        chain.row_partials(
+                            &grid,
+                            a,
+                            i,
+                            j,
+                            &fields[spec.field],
+                            &aux[range.clone()],
+                            |n, partial| product += partial * e[spec.field][grid.idx(n, j)],
+                        );
+                        let dev = (product - fd[grid.idx(i, j)]).abs() / scale;
+                        worst = worst.max(dev);
+                    }
+                }
+                // Measured worst (debug, NR-24): 2.6e-11 over all orders
+                // and both auxiliaries, the FD rounding floor.
+                assert!(
+                    worst < 1e-9,
+                    "order {order:?}, auxiliary {a}: worst deviation {worst:.3e} of scale {scale:.3e}"
+                );
+            }
+        }
     }
 
     /// On a sinh-mapped grid, the interior stencil rows of the

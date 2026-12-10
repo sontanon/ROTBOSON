@@ -12,6 +12,6 @@
 pub mod kernels;
 
 pub use kernels::{
-    jacobian_physical, residual_boundary, residual_physical, BoundaryPoint, JetPoint, GNUM,
-    JAC_COLS, JACOBIAN_STRUCTURE, JET_COMPONENTS,
+    jacobian_aux_physical, jacobian_physical, residual_boundary, residual_physical, BoundaryPoint,
+    JetPoint, AUX_COLS, AUX_STRUCTURE, GNUM, JAC_COLS, JACOBIAN_STRUCTURE, JET_COMPONENTS,
 };

@@ -12,8 +12,8 @@
 //! to the fixture tolerance (a few ULP, not bit-exactness).
 
 use crate::generated::kernels::{
-    jacobian_physical, residual_boundary, residual_physical, BoundaryPoint, JetPoint, GNUM,
-    JAC_COLS, JET_COMPONENTS,
+    jacobian_aux_physical, jacobian_physical, residual_boundary, residual_physical, BoundaryPoint,
+    JetPoint, AUX_COLS, GNUM, JAC_COLS, JET_COMPONENTS,
 };
 
 /// One parsed fixture line: `key value...`.
@@ -157,7 +157,7 @@ fn jacobian_laplacian_coefficients_are_one() {
         q1: 1.0,
         q2: 1.0,
     };
-    let j = jacobian_physical(&p);
+    let j = jacobian_physical(&p, [0.7, -0.4]);
     assert_eq!(
         j[0][3].to_bits(),
         1.0_f64.to_bits(),
@@ -233,10 +233,12 @@ fn jacobian_physical_matches_sympy_references() {
         let d_z = arr6(&lines[idx + 2]);
         let d_rho_rho = arr6(&lines[idx + 3]);
         let d_zz = arr6(&lines[idx + 4]);
-        let base = idx + 5;
+        let aux: Vec<f64> = lines[idx + 5].values.clone();
+        let base = idx + 6;
         let scal = |i: usize| lines[base + i].values[0];
         let expect: Vec<f64> = lines[base + 6].values.clone();
-        idx += 12;
+        let expect_aux: Vec<f64> = lines[base + 7].values.clone();
+        idx += 14;
         let p = JetPoint {
             u,
             d_rho,
@@ -250,7 +252,7 @@ fn jacobian_physical_matches_sympy_references() {
             q1: scal(4),
             q2: scal(5),
         };
-        let got = jacobian_physical(&p);
+        let got = jacobian_physical(&p, [aux[0], aux[1]]);
         let flat: Vec<f64> = got.iter().flat_map(|row| row.iter().copied()).collect();
         assert_eq!(flat.len(), GNUM * JAC_COLS);
         let dev = worst_deviation(&flat, &expect);
@@ -258,6 +260,15 @@ fn jacobian_physical_matches_sympy_references() {
         assert!(
             dev <= tol,
             "jacobian_physical deviation {dev:.3e} > {tol:.0e} at state:\n{p:#?}"
+        );
+        let got_aux = jacobian_aux_physical(&p);
+        let flat_aux: Vec<f64> = got_aux.iter().flat_map(|row| row.iter().copied()).collect();
+        assert_eq!(flat_aux.len(), GNUM * AUX_COLS);
+        let dev = worst_deviation(&flat_aux, &expect_aux);
+        worst = worst.max(dev);
+        assert!(
+            dev <= tol,
+            "jacobian_aux_physical deviation {dev:.3e} > {tol:.0e} at state:\n{p:#?}"
         );
     }
     println!("kernel_parity jacobian_physical: worst normalized deviation {worst:.3e}");

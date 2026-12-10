@@ -496,20 +496,27 @@ def build_c():
     return s, R, f, Jc
 
 
-def physical_jacobian() -> list[list[sp.Expr]]:
-    """Return the 6x31 Jacobian of the residual brackets w.r.t. the physical jet.
+def _physical_residuals() -> tuple[dict[str, sp.Expr], list[sp.Expr], list[sp.Expr], list[sp.Expr]]:
+    """The residual brackets in the physical jet, with the auxiliaries as symbols.
 
-    Columns are ``[u_k, Dr_k, Dz_k, Drr_k, Dzz_k]`` for ``k = 1..6`` (the
-    physical derivatives ``∂_r u_k`` etc.), then ``w``.  Unlike
-    :func:`jacobian`, there is no ``dr2*dzodr`` row factor: each entry is
-    ``∂R_i/∂(physical jet)`` for the bracket ``R_i``, with no rescale and
-    no ``dw/dxi`` factor.  The ``lambda`` row keeps the analytic
-    order-``p`` auxiliary chain (through ``Dr_u6_aux`` / ``Dr_u7_aux``),
-    now expressed in the physical derivatives.  Expressions are rewritten
-    into the C/global namespace as in :func:`to_c`, but without the step
-    fold (no ``r -> ri*dr``, no ``dr2``/``dzodr`` conversion).
+    Returns ``(s, R_physical, jet_columns, aux_columns)``. The step-scaled
+    subtypes are replaced by ``step * physical derivative``, so the steps
+    cancel. The regularization auxiliaries ``Dr_u6`` / ``Dr_u7`` (the
+    ``order + 2`` radial derivatives of ``Dr(alpha)/r`` and ``Dr(H)/r``
+    that the assembly computes, exactly as ``residual_physical`` takes
+    them) stay plain symbols: they are not functions of the point-local
+    jet, so differentiating through an analytic stand-in would give the
+    Jacobian of a different discretization (NR-24). ``jet_columns`` is
+    ``[u_k, Dr_k, Dz_k, Drr_k, Dzz_k]`` for ``k = 1..6``, then ``w``;
+    ``aux_columns`` is ``[Dr_u6, Dr_u7]``.
     """
     s = build_symbols()
+    aux_columns: list[sp.Expr] = [
+        sp.Symbol("Dr_u6", real=True),
+        sp.Symbol("Dr_u7", real=True),
+    ]
+    s["Dr_u6_aux"] = aux_columns[0]
+    s["Dr_u7_aux"] = aux_columns[1]
     R = residuals(s)
 
     d_rho = {k: sp.symbols(f"Dr{k}", real=True) for k in range(1, 7)}
@@ -518,9 +525,7 @@ def physical_jacobian() -> list[list[sp.Expr]]:
     d_zz = {k: sp.symbols(f"Dzz{k}", real=True) for k in range(1, 7)}
 
     # Substitute the step-scaled subtypes on the actual symbol objects.
-    # The steps cancel (the residuals divide by dr/dz/dr2/dz2, and the
-    # auxiliary chain divides by dr/dr2), including inside R5's embedded
-    # Dr_u6_aux / Dr_u7_aux expressions.
+    # The steps cancel (the residuals divide by dr/dz/dr2/dz2).
     step_subs: dict[sp.Basic | complex, sp.Expr | complex] = {}
     for k in range(1, 7):
         step_subs[s[f"dRu{k}"]] = _as_expr(s["dr"] * d_rho[k])
@@ -529,51 +534,94 @@ def physical_jacobian() -> list[list[sp.Expr]]:
         step_subs[s[f"dZZu{k}"]] = _as_expr(s["dz2"] * d_zz[k])
     R_physical = [_as_expr(r.subs(step_subs)) for r in R]
 
-    columns: list[sp.Expr] = []
+    jet_columns: list[sp.Expr] = []
     for k in range(1, 7):
-        columns += [s[f"u{k}"], d_rho[k], d_z[k], d_rho_rho[k], d_zz[k]]
-    columns += [s["w"]]
-    J_physical = [[_as_expr(sp.diff(row, col)) for col in columns] for row in R_physical]
+        jet_columns += [s[f"u{k}"], d_rho[k], d_z[k], d_rho_rho[k], d_zz[k]]
+    jet_columns += [s["w"]]
+    return s, R_physical, jet_columns, aux_columns
 
+
+def _to_physical_namespace(s: dict[str, sp.Expr], expr: sp.Expr) -> sp.Expr:
+    """Mirror ``to_c``'s namespace substitutions, without the step fold."""
+    converted = c_namespace_symbols()
+    e = expr.subs(
+        {
+            sp.exp(2 * s["u1"]): converted["alpha2"],
+            sp.exp(2 * s["u3"]): converted["h2"],
+            sp.exp(2 * s["u4"]): converted["a2"],
+            s["u5"]: converted["psi"],
+            s["u6"]: converted["lambda"],
+        }
+    )
+    # beta only ever enters via wplOmega = w + l*beta.
+    e = sp.expand(e.subs(s["u2"], (converted["wplOmega"] - s["w"]) / s["l"]))
+    # Scalar-field products: squares before linear forms.
+    e = e.subs(
+        {
+            s["rl"] ** 2 * converted["psi"] ** 2: converted["phi2"],
+            s["rlm1"] ** 2 * converted["psi"] ** 2: converted["phi2or2"],
+        }
+    )
+    e = e.subs(
+        {
+            s["rl"] * converted["psi"]: converted["phi"],
+            s["rlm1"] * converted["psi"]: converted["phior"],
+        }
+    )
+    # A bare exp(u1) (the lambda row's 2*h2/alpha factor in front of the
+    # auxiliary) arrives as sqrt(alpha2): name it alpha.
+    # Only half-integer powers of alpha2 are renamed; whole powers stay alpha2.
+    alpha2, alpha = converted["alpha2"], sp.Symbol("alpha")
+    e = e.replace(
+        lambda t: t.is_Pow and t.base == alpha2 and t.exp.is_Rational and t.exp.q == 2,
+        lambda t: alpha ** (2 * t.exp),
+    )
+    return _as_expr(sp.expand(e))
+
+
+def _check_no_step_symbols(rows: list[list[sp.Expr]]) -> None:
+    """Assert that no step or step-scaled subtype symbol survived."""
     forbidden = {"dr", "dz", "dr2", "dz2", "dzodr", "drodz", "ri"}
     forbidden.update(f"{var}{k}" for var in ("dRu", "dZu", "dRRu", "dZZu") for k in range(1, 7))
     leftovers = {
         sym.name
-        for row in J_physical
+        for row in rows
         for entry in row
         for sym in entry.free_symbols
         if isinstance(sym, sp.Symbol) and sym.name in forbidden
     }
     assert not leftovers, f"physical Jacobian still has step/subtype symbols: {leftovers}"
 
-    converted = c_namespace_symbols()
 
-    def to_physical_namespace(expr: sp.Expr) -> sp.Expr:
-        """Mirror ``to_c``'s namespace substitutions, without the step fold."""
-        e = expr.subs(
-            {
-                sp.exp(2 * s["u1"]): converted["alpha2"],
-                sp.exp(2 * s["u3"]): converted["h2"],
-                sp.exp(2 * s["u4"]): converted["a2"],
-                s["u5"]: converted["psi"],
-                s["u6"]: converted["lambda"],
-            }
-        )
-        # beta only ever enters via wplOmega = w + l*beta.
-        e = sp.expand(e.subs(s["u2"], (converted["wplOmega"] - s["w"]) / s["l"]))
-        # Scalar-field products: squares before linear forms.
-        e = e.subs(
-            {
-                s["rl"] ** 2 * converted["psi"] ** 2: converted["phi2"],
-                s["rlm1"] ** 2 * converted["psi"] ** 2: converted["phi2or2"],
-            }
-        )
-        e = e.subs(
-            {
-                s["rl"] * converted["psi"]: converted["phi"],
-                s["rlm1"] * converted["psi"]: converted["phior"],
-            }
-        )
-        return _as_expr(sp.expand(e))
+def physical_jacobian() -> list[list[sp.Expr]]:
+    """Return the 6x31 Jacobian of the residual brackets w.r.t. the physical jet.
 
-    return [[to_physical_namespace(entry) for entry in row] for row in J_physical]
+    Columns are ``[u_k, Dr_k, Dz_k, Drr_k, Dzz_k]`` for ``k = 1..6`` (the
+    physical derivatives ``∂_r u_k`` etc.), then ``w``.  Unlike
+    :func:`jacobian`, there is no ``dr2*dzodr`` row factor: each entry is
+    ``∂R_i/∂(physical jet)`` for the bracket ``R_i``, with no rescale and
+    no ``dw/dxi`` factor.  The regularization auxiliaries ``Dr_u6`` /
+    ``Dr_u7`` are held fixed (they are inputs, as in ``residual_physical``);
+    their dependence on the grid values is the assembly's ``order + 2``
+    chain, weighted by :func:`physical_aux_jacobian` (NR-24).  Expressions
+    are rewritten into the C/global namespace as in :func:`to_c`, but
+    without the step fold (no ``r -> ri*dr``, no ``dr2``/``dzodr``
+    conversion).
+    """
+    s, R_physical, jet_columns, _aux = _physical_residuals()
+    J_physical = [[_as_expr(sp.diff(row, col)) for col in jet_columns] for row in R_physical]
+    _check_no_step_symbols(J_physical)
+    return [[_to_physical_namespace(s, entry) for entry in row] for row in J_physical]
+
+
+def physical_aux_jacobian() -> list[list[sp.Expr]]:
+    """Return the 6x2 partials ``∂R_i/∂(Dr_u6, Dr_u7)`` of the residual brackets.
+
+    Only the lambda row is nonzero. The assembly multiplies these by the
+    exact derivative of its ``order + 2`` auxiliary chain with respect to
+    the grid values of ``log(alpha)`` and ``log(h)`` (NR-24).
+    """
+    s, R_physical, _jet, aux_columns = _physical_residuals()
+    J_aux = [[_as_expr(sp.diff(row, col)) for col in aux_columns] for row in R_physical]
+    _check_no_step_symbols(J_aux)
+    return [[_to_physical_namespace(s, entry) for entry in row] for row in J_aux]

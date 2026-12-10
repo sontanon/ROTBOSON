@@ -90,7 +90,7 @@ use std::ops::{Index, IndexMut, Range};
 
 use crate::field::{Field, FieldError, FieldSet, Parities, Parity};
 use crate::mesh::{Axis, Grid2d, GridError};
-use crate::stencil::{Accuracy, Derivative, Stencil1d, StencilError, Stencils};
+use crate::stencil::{Accuracy, Derivative, StencilError, Stencils};
 
 /// Everything that can go wrong while taking derivatives.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -374,6 +374,13 @@ impl Derivatives {
         self.first.closure_accuracy()
     }
 
+    /// The first-derivative stencils at `order + 2` (the regularization
+    /// auxiliaries): the table [`Derivatives::derivative_into`] uses for
+    /// that accuracy, so the Jacobian of the auxiliaries can share it.
+    pub fn first_raised(&self) -> &Stencils {
+        &self.first_raised
+    }
+
     /// The stencils for `derivative` at `accuracy` along `direction`:
     /// borrowed if they are stored, built otherwise.
     fn rules(
@@ -602,7 +609,7 @@ impl Derivatives {
             for i in ghost..n_total {
                 let target = &mut out[self.real_part(i)];
                 target.fill(0.0);
-                for (offset, weight) in rule_for_row(rules, i, n_total).iter() {
+                for (offset, weight) in rules.rule_for_row(i, n_total).iter() {
                     let (source_row, sign) = mirror(i as isize + offset as isize, ghost, parity);
                     let coefficient = sign * weight * scale;
                     let source = &input[self.real_part(source_row)];
@@ -695,22 +702,15 @@ impl Derivatives {
 }
 
 /// The real cell that holds the value at index `m`, and the sign to apply:
-/// the mirror rule `u[m] = s · u[2g − 1 − m]` for `m < g`.
-fn mirror(m: isize, ghost: usize, parity: Parity) -> (usize, f64) {
+/// the mirror rule `u[m] = s · u[2g − 1 − m]` for `m < g`. Every sweep
+/// reads its input through this rule, so the Jacobian folds through it too.
+pub fn mirror(m: isize, ghost: usize, parity: Parity) -> (usize, f64) {
     let g = ghost as isize;
     if m < g {
         ((2 * g - 1 - m) as usize, parity.sign())
     } else {
         (m as usize, 1.0)
     }
-}
-
-/// The rule for cell `row` on an axis of `n_total` cells: the closure
-/// `outer(k)` for the last `half_width` cells, the interior rule elsewhere.
-fn rule_for_row(rules: &Stencils, row: usize, n_total: usize) -> &Stencil1d {
-    rules
-        .outer(n_total - 1 - row)
-        .unwrap_or_else(|| rules.interior())
 }
 
 /// The lowest index any real cell's rule reads on `axis` (before the
