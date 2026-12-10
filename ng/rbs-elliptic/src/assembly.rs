@@ -2800,11 +2800,12 @@ mod tests {
     }
 
     /// The v2 Jacobian (through the facade) agrees entrywise with
-    /// the verbatim v1 assembly: `|a - b| <= 1e-13 * max(1, |a|)` at
+    /// the verbatim v1 assembly: `|a - b| <= 1e-13 * max(1, max |a| over the row)` at
     /// the fixedphi fixture size (totals 10) and at a rich totals-12
     /// state, reporting the worst plain (fields 0..4) and lambda rows
     /// separately. The lambda rows stay C-like (analytic order-`p`
     /// chain), so this must hold there too -- exactness is NR-24.
+    /// Row-scaled because some lambda entries are cancellations (owner decision 2026-12-10).
     #[test]
     fn jacobian_v2_matches_v1_entrywise() {
         let params = smoke_params();
@@ -2839,10 +2840,13 @@ mod tests {
             let mut worst_lambda = 0.0f64;
             let mut worst_lambda_at = 0usize;
             for row in 0..pattern.nrows {
+                let span = pattern.row_ptrs[row]..pattern.row_ptrs[row + 1];
+                let row_scale = reference[span.clone()]
+                    .iter()
+                    .fold(1.0_f64, |m, v| m.max(v.abs()));
                 let field = row / dim;
-                for pos in pattern.row_ptrs[row]..pattern.row_ptrs[row + 1] {
-                    let ratio =
-                        (reference[pos] - actual[pos]).abs() / reference[pos].abs().max(1.0);
+                for pos in span {
+                    let ratio = (reference[pos] - actual[pos]).abs() / row_scale;
                     if field == 5 {
                         if ratio > worst_lambda {
                             worst_lambda = ratio;

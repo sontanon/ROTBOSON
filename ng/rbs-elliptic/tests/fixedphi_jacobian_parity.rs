@@ -50,8 +50,11 @@ use rbs_elliptic::assembly::{
 };
 use rbs_elliptic::initial::SolveState;
 
-/// Values agree to this relative tolerance (a few ULP; the C and the
-/// generated kernels associate differently).
+/// Values agree to this tolerance, relative to the largest reference
+/// entry of the same row (floored at 1). Row scaling, not per-entry
+/// scaling: some lambda-row entries are cancellations of terms ~2400x
+/// larger than the entry, so a per-entry ratio would measure roundoff
+/// amplified by the cancellation (NR-21 4c, owner decision 2026-12-10).
 const TOLERANCE: f64 = 1e-13;
 
 fn read_f64s(path: &str) -> Vec<f64> {
@@ -127,12 +130,21 @@ fn fixedphi_jacobian_matches_the_c_dump() {
     assert_eq!(ja_c, jac.col_inds, "column indices differ");
     assert_eq!(a_c.len(), jac.vals.len(), "values length");
 
-    // Values: identical to a few ULP everywhere.
+    // Values: identical to a few ULP of each row's scale.
     let mut worst = 0.0_f64;
     let mut worst_at = 0usize;
     let mut mismatches = 0usize;
+    // Row scale: the largest |reference| entry in each row, floored at 1.
+    let mut scale = vec![1.0_f64; a_c.len()];
+    for row in 0..row_ptrs.len() - 1 {
+        let span = row_ptrs[row]..row_ptrs[row + 1];
+        let row_max = a_c[span.clone()]
+            .iter()
+            .fold(1.0_f64, |m, v| m.max(v.abs()));
+        scale[span].fill(row_max);
+    }
     for (n, (&c, &r)) in a_c.iter().zip(&jac.vals).enumerate() {
-        let d = (c - r).abs() / c.abs().max(1.0);
+        let d = (c - r).abs() / scale[n];
         if d > TOLERANCE {
             mismatches += 1;
         }
