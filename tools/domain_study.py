@@ -45,6 +45,8 @@ OMEGA = 0.7069  # held fixed in every solve
 # dM/domega on the branch near omega = 0.7069, from campaign steps 119 and 121 (h = 0.125).
 # |Delta M| / DM_DOMEGA is the frequency shift that changes M by the same amount.
 DM_DOMEGA = 1.405
+# dJ/domega on the same branch, from campaign steps with omega = 0.704681 and 0.709176.
+DJ_DOMEGA = 1.991
 NUM_THREADS = 16
 
 # C parameter key -> dataset name in solution.h5 (and seed file name).
@@ -218,6 +220,39 @@ def observed_order(m_coarse: float, m_mid: float, m_fine: float) -> float:
     return math.log2(abs(m_coarse - m_mid) / abs(m_mid - m_fine))
 
 
+def power_law_exponent_triple(
+    outer_radii: tuple[float, float, float], values: tuple[float, float, float]
+) -> float:
+    """Exponent p in values = J_inf + A * L^-p, from three (L, value) points."""
+    radius1, radius2, radius3 = outer_radii
+    value1, value2, value3 = values
+    observed_ratio = (value1 - value2) / (value2 - value3)
+
+    def ratio(exponent: float) -> float:
+        return (math.pow(radius1, -exponent) - math.pow(radius2, -exponent)) / (
+            math.pow(radius2, -exponent) - math.pow(radius3, -exponent)
+        )
+
+    low, high = 0.01, 10.0
+    for _ in range(80):
+        midpoint = 0.5 * (low + high)
+        if ratio(midpoint) < observed_ratio:
+            low = midpoint
+        else:
+            high = midpoint
+    return 0.5 * (low + high)
+
+
+def format_two_significant_figures(value: float) -> str:
+    """Format a nonzero number to two significant figures, e.g. 1.7e-4."""
+    exponent = math.floor(math.log10(abs(value)))
+    mantissa = round(value / 10**exponent, 1)
+    if abs(mantissa) >= 10:
+        mantissa /= 10
+        exponent += 1
+    return f"{mantissa:.1f}e{exponent}"
+
+
 @dataclass(frozen=True)
 class SweepRow:
     """One converged case in a sweep: its grid, observables and errors against the reference."""
@@ -245,8 +280,8 @@ def sweep_table(name: str, results: dict[Case, Result | None]) -> tuple[list[str
     lines = [
         f"### {name} (reference: {cases[-1].name}, L = {cases[-1].outer_radius:g}, h = {cases[-1].h:g})",
         "",
-        "| L | boundary node | h | N | Newton iters | M | J | abs(M - M_ref) | abs(J - J_ref) | omega-equivalent | order p |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| L | boundary node | h | N | Newton iters | M | J | abs(M - M_ref) | abs(J - J_ref) | omega-equivalent (M) | order p (M) | order p (J) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     rows: list[SweepRow] = []
     for i, case in enumerate(cases):
@@ -254,22 +289,24 @@ def sweep_table(name: str, results: dict[Case, Result | None]) -> tuple[list[str
         if res is None:
             lines.append(
                 f"| {case.outer_radius:g} | {case.boundary_node:g} | {case.h:g} | {case.n} "
-                "| did not converge | | | | | | |"
+                "| did not converge | | | | | | | |"
             )
             continue
         dm = abs(res.mass - ref.mass)
         dj = abs(res.angular_momentum - ref.angular_momentum)
-        order = ""
+        order_m = ""
+        order_j = ""
         if name.startswith("resolution") and i + 2 < len(cases):
             mid, fine = results[cases[i + 1]], results[cases[i + 2]]
             if mid is not None and fine is not None:
-                order = f"{observed_order(res.mass, mid.mass, fine.mass):.2f}"
+                order_m = f"{observed_order(res.mass, mid.mass, fine.mass):.2f}"
+                order_j = f"{observed_order(res.angular_momentum, mid.angular_momentum, fine.angular_momentum):.2f}"
         is_ref = case == cases[-1]
         lines.append(
             f"| {case.outer_radius:g} | {case.boundary_node:g} | {case.h:g} | {case.n} "
             f"| {res.iterations} | {res.mass:.10f} | {res.angular_momentum:.10f} "
             f"| {'ref' if is_ref else f'{dm:.3e}'} | {'ref' if is_ref else f'{dj:.3e}'} "
-            f"| {'ref' if is_ref else f'{dm / DM_DOMEGA:.3e}'} | {order} |"
+            f"| {'ref' if is_ref else f'{dm / DM_DOMEGA:.3e}'} | {order_m} | {order_j} |"
         )
         rows.append(
             SweepRow(
@@ -290,9 +327,14 @@ def sweep_table(name: str, results: dict[Case, Result | None]) -> tuple[list[str
     return lines + [""], rows
 
 
-def plot(rows: list[SweepRow], domain_error_l16: float, figure: Path) -> None:
-    """Two panels: abs(Delta M) against L, and abs(Delta M) against h."""
-    fig, (ax_l, ax_h) = plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
+def plot(
+    rows: list[SweepRow],
+    domain_error_l16: float,
+    j_fits: dict[str, tuple[float, float]],
+    figure: Path,
+) -> None:
+    """Three panels: abs(Delta M) against L, abs(Delta M) against h, and abs(J - J_inf) against L."""
+    fig, (ax_l, ax_h, ax_j) = plt.subplots(1, 3, figsize=(18, 5), constrained_layout=True)
     for sweep, color in (("domain_h0.125", "tab:blue"), ("domain_h0.25", "tab:orange")):
         pts = [r for r in rows if r.sweep == sweep and r.abs_dM > 0]
         ax_l.semilogy(
@@ -321,6 +363,24 @@ def plot(rows: list[SweepRow], domain_error_l16: float, figure: Path) -> None:
     )
     ax_h.set_xlabel("grid step h")
     ax_h.set_title("Resolution sweep: |M(h) - M(h_ref)|")
+
+    for sweep, color in (("domain_h0.125", "tab:blue"), ("domain_h0.25", "tab:orange")):
+        j_inf = j_fits[sweep][0]
+        j_pts = [r for r in rows if r.sweep == sweep and abs(r.J - j_inf) > 0]
+        ax_j.loglog(
+            [r.L for r in j_pts],
+            [abs(r.J - j_inf) for r in j_pts],
+            "o-",
+            color=color,
+            label=f"h = {sweep.removeprefix('domain_h')} (J_inf from L^-3 fit)",
+        )
+    guide_l = np.array([8.0, 64.0])
+    ax_j.loglog(guide_l, j_fits["domain_h0.25"][1] * guide_l**-3, "k--", label="L^-3")
+    ax_j.set_xlabel("outer radius L")
+    ax_j.set_title("Domain sweep: |J(L) - J_inf|")
+    ax_j.set_ylabel("|J(L) - J_inf|")
+    ax_j.grid(alpha=0.3, which="both")
+    ax_j.legend(fontsize=9)
 
     for ax in (ax_l, ax_h):
         ax.set_ylabel("|Delta M| (Komar mass)")
@@ -364,15 +424,77 @@ def report(doc: Path, figure: Path) -> int:
             raise SystemExit(f"case h={h} N={n} did not converge")
         return res.mass
 
+    def angular_momentum(h: float, n: int) -> float:
+        res = results[Case(h, n)]
+        if res is None:
+            raise SystemExit(f"case h={h} N={n} did not converge")
+        return res.angular_momentum
+
+    # Fit J = J_inf + A L^-3 in each domain sweep (columns [1, L^-3]).
+    j_fits: dict[str, tuple[float, float]] = {}
+    for sweep_name in ("domain_h0.125", "domain_h0.25"):
+        sweep_rows = [r for r in rows if r.sweep == sweep_name]
+        outer_radii = np.array([r.L for r in sweep_rows], dtype=float)
+        j_values = np.array([r.J for r in sweep_rows], dtype=float)
+        design = np.column_stack([np.ones_like(outer_radii), outer_radii**-3])
+        coef = np.linalg.lstsq(design, j_values, rcond=None)[0]
+        j_fits[sweep_name] = (float(coef[0]), float(coef[1]))
+
+    # Free-exponent p from consecutive triples in each domain sweep.
+    triple_ps: list[float] = []
+    for sweep_name in ("domain_h0.125", "domain_h0.25"):
+        sweep_rows = [r for r in rows if r.sweep == sweep_name]
+        for first, second, third in zip(sweep_rows, sweep_rows[1:], sweep_rows[2:], strict=False):
+            # Skip the h = 0.25 triple ending at L = 64: its last J step is 2.9e-6, near the floor.
+            if abs(second.J - third.J) < 5e-6:
+                continue
+            triple_ps.append(
+                power_law_exponent_triple(
+                    (first.L, second.L, third.L), (first.J, second.J, third.J)
+                )
+            )
+
+    j_inf_h0125 = j_fits["domain_h0.125"][0]
+    a_h025 = j_fits["domain_h0.25"][1]
+    domain_j_l16 = abs(angular_momentum(0.125, 126) - j_inf_h0125)
+    raw_j_l16_l32 = abs(angular_momentum(0.125, 126) - angular_momentum(0.125, 254))
+    tail_j_l32 = a_h025 * 32**-3
+
     domain_l16 = abs(mass(0.125, 126) - mass(0.125, 254))
-    tail_l32 = abs(mass(0.25, 126) - mass(0.25, 254))
+    m_domain_h025 = abs(mass(0.25, 62) - mass(0.25, 126))
+    m_discrepancy = abs(domain_l16 - m_domain_h025)
+    m_bound = max(domain_l16, m_domain_h025)
     resolution_h0125 = abs(mass(0.125, 126) - mass(0.0625, 254))
+    resolution_j_raw = abs(angular_momentum(0.125, 126) - angular_momentum(0.0625, 254))
+    order_j_first = observed_order(
+        angular_momentum(0.5, 30), angular_momentum(0.25, 62), angular_momentum(0.125, 126)
+    )
+    order_j_last = observed_order(
+        angular_momentum(0.25, 62), angular_momentum(0.125, 126), angular_momentum(0.0625, 254)
+    )
+    order_m_last = observed_order(mass(0.25, 62), mass(0.125, 126), mass(0.0625, 254))
+    resolution_j = resolution_j_raw * 2**order_j_last / (2**order_j_last - 1)
+    resolution_m = resolution_h0125 * 2**order_m_last / (2**order_m_last - 1)
+    ratio_j = domain_j_l16 / resolution_j
+    # L where A L^-3 equals the J resolution error.
+    crossover_l = (a_h025 / resolution_j) ** (1 / 3)
+    j_at_l24 = a_h025 * 24**-3
+    m_ratio = m_bound / resolution_h0125
     slope_l16 = abs(mass(0.125, 190) - mass(0.125, 94)) / (
         Case(0.125, 190).outer_radius - Case(0.125, 94).outer_radius
     )
-    node_shift = abs(Case(0.125, 126).boundary_node - Case(0.0625, 254).boundary_node)
+    j_slope_l16 = 3 * a_h025 / 16**4
+    resolution_rows = [r for r in rows if r.sweep == "resolution_L16"]
+    j_shift_pct = 0.0
+    m_shift_pct = 0.0
+    for upper, lower in zip(resolution_rows, resolution_rows[1:], strict=False):
+        shift = abs(lower.boundary_node - upper.boundary_node)
+        j_shift_pct = max(j_shift_pct, 100 * j_slope_l16 * shift / abs(upper.J - lower.J))
+        m_shift_pct = max(m_shift_pct, 100 * slope_l16 * shift / abs(upper.M - lower.M))
+    # A fractional change eps in a difference changes a log2 ratio by about eps / ln(2).
+    order_change = (j_shift_pct / 100) / math.log(2)
 
-    plot(rows, domain_l16, figure)
+    plot(rows, domain_l16, j_fits, figure)
     print(f"wrote {figure}")
 
     commit = subprocess.run(
@@ -389,18 +511,25 @@ def report(doc: Path, figure: Path) -> int:
         f"Date: {time.strftime('%Y-%m-%d')}",
         f"Commit: {commit}",
         "",
-        "The C solver solves one l=1 boson star on several grids. The frequency is held fixed at",
-        f"omega = {OMEGA}, so every grid solves for the same physical star. The star is step 120 of",
-        "the l=1 runbook campaign (`out/campaigns/runbook-l1`), used as the initial guess.",
-        "The observables are the Komar mass M and angular momentum J.",
+        "The C solver solves one l=1 boson star on several grids, with the coordinate frequency",
+        f"held fixed at omega = {OMEGA}.",
+        "Up to boundary effects this is the same physical star on every grid.",
+        "The Robin outer conditions leave the asymptotic lapse and shift slightly off their flat",
+        "values (by about L^-3 and L^-4), so the physical frequency differs between grids by a",
+        "tiny amount. That is the main mechanism of the domain error below.",
+        "The star is step 120 of the l=1 runbook campaign (`out/campaigns/runbook-l1`), used as",
+        "the initial guess. The observables are the Komar mass M and angular momentum J.",
         "",
         "- **L** is the solver's outer radius `rr_inf` = h (N + 2). The boundary conditions are",
         '  imposed at the last grid node, at h (N + 1.5) (column "boundary node").',
         "- **abs(M - M_ref)** is the raw difference from the sweep's reference case (its last row).",
         "  No Richardson extrapolation.",
-        f"- **omega-equivalent** is abs(M - M_ref) / (dM/domega), with dM/domega = {DM_DOMEGA} on the",
-        "  branch at this omega: the frequency shift that changes M by the same amount.",
-        "- **order p** = log2 of the ratio of two consecutive differences (three levels, h halving).",
+        f"- **omega-equivalent** (M only) is abs(M - M_ref) / (dM/domega), with dM/domega = {DM_DOMEGA:g} on the",
+        "  branch at this omega: the frequency shift that changes M by the same amount. For J use",
+        f"  dJ/domega = {DJ_DOMEGA:g} (campaign steps omega = 0.704681 and 0.709176; dM/dJ = 0.7055 ≈ omega, as",
+        "  the first law requires).",
+        "- **order p** (M only) = log2 of the ratio of two consecutive differences (three levels, h halving).",
+        f"  For J: {order_j_first:.2f} and {order_j_last:.2f}.",
         "",
         "## Reproduce",
         "",
@@ -412,7 +541,7 @@ def report(doc: Path, figure: Path) -> int:
         "",
         "## Figure",
         "",
-        f"![abs(Delta M) against L and against h]({figure_rel})",
+        f"![abs(Delta M) against L, abs(Delta M) against h, and abs(J - J_inf) against L]({figure_rel})",
         "",
         "## Tables",
         "",
@@ -422,11 +551,11 @@ def report(doc: Path, figure: Path) -> int:
     page += [
         "## Numbers side by side",
         "",
-        f"- Domain error at the production grid (L = 16 against L = 32, h = 0.125): abs(Delta M) = {domain_l16:.3e} (omega-equivalent {domain_l16 / DM_DOMEGA:.3e}).",
-        f"- Resolution error at the production grid (h = 0.125 against h = 0.0625, L = 16): abs(Delta M) = {resolution_h0125:.3e} (omega-equivalent {resolution_h0125 / DM_DOMEGA:.3e}).",
-        f"- Ratio domain / resolution at the production grid: {domain_l16 / resolution_h0125:.3g}.",
-        f"- Domain error left in an L = 32 reference (L = 32 against L = 64, h = 0.25): abs(Delta M) = {tail_l32:.3e}.",
-        f"- Slope abs(dM/dL) near L = 16 (L = 12 and L = 24 runs, h = 0.125): {slope_l16:.3e}. The boundary node of the h = 0.125 and h = 0.0625 runs differs by {node_shift:g}; slope times shift = {slope_l16 * node_shift:.3e}.",
+        f"- **J (clean observable).** The domain error falls off as L^-3: a fit J_inf + A L^-3 gives A = {a_h025:.2f} (h = 0.25, L = 16–64) and free-exponent fits give p = {min(triple_ps):.1f}–{max(triple_ps):.1f} in both sweeps. At the production grid (L = 16, h = 0.125) the domain error is {format_two_significant_figures(domain_j_l16)} (omega-equivalent {format_two_significant_figures(domain_j_l16 / DJ_DOMEGA)}). The raw L = 16 vs L = 32 difference is {format_two_significant_figures(raw_j_l16_l32)}, because the L = 32 reference still carries about {format_two_significant_figures(tail_j_l32)}.",
+        f"- **J resolution error** at h = 0.125, L = 16: {format_two_significant_figures(resolution_j_raw)} raw, {format_two_significant_figures(resolution_j)} Richardson (p = {order_j_last:.2f}). **J domain / resolution ≈ {ratio_j:.1f}.** The domain error equals the resolution error at L ≈ {crossover_l:.0f}; L = 24 gives {format_two_significant_figures(j_at_l24)}.",
+        f"- **M.** The domain error is not resolved by these runs. M(L) is non-monotone in both sweeps, and the L = 16 vs L = 32 difference is {format_two_significant_figures(domain_l16)} at h = 0.125 but {format_two_significant_figures(m_domain_h025)} at h = 0.25. That {format_two_significant_figures(m_discrepancy)} discrepancy is an L-dependent resolution error as large as the effect itself. **Bound: |M domain error| ≲ {format_two_significant_figures(m_bound)} at L = 16**, against an M resolution error of {format_two_significant_figures(resolution_h0125)} raw ({format_two_significant_figures(resolution_m)} Richardson). So M domain / resolution ≲ {m_ratio:.2f}. In M the clock-normalisation and frequency-shift effects of the boundary nearly cancel (first law), which is why M is so insensitive.",
+        f"- **Tail at L = 32.** J: about {format_two_significant_figures(tail_j_l32)}. M: below the ±2e-6 floor seen between L = 32 and L = 64 at h = 0.25.",
+        f"- **Boundary-node shift** in the resolution sweep (h·(N + 1.5) moves by h/2 per level): at most {j_shift_pct:.1f}% of the J differences and below 1% of the M differences (computed maximum {m_shift_pct:.2f}%). It changes the observed order by ≤ {order_change:.2f}.",
     ]
     if failed:
         page.append(f"- Did not converge: {', '.join(failed)}.")
