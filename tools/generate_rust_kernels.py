@@ -91,6 +91,29 @@ def rust_expr(expr: sp.Expr) -> str:
     return code
 
 
+def rust_float_expr(expr: sp.Expr) -> str:
+    """``rust_expr`` with bare integer literals written as float literals.
+
+    Differentiation produces integer coefficients (``2*lambda``, a bare
+    ``1``) that the Rust printer emits without a decimal point; those are
+    type errors in ``f64`` code.  Integer exponents inside ``powi(...)``
+    stay integer: they are parked behind private-use placeholders while
+    the remaining bare integers gain a ``.0``.
+    """
+    code = rust_expr(expr)
+    exponents: list[str] = []
+
+    def _protect(match: re.Match[str]) -> str:
+        exponents.append(match.group(0))
+        return chr(0xE000 + len(exponents) - 1)
+
+    code = re.sub(r"powi\(-?\d+\)", _protect, code)
+    code = re.sub(r"(?<![A-Za-z0-9_.])(\d+)(?![A-Za-z0-9_.])", r"\1.0", code)
+    for index, text in enumerate(exponents):
+        code = code.replace(chr(0xE000 + index), text)
+    return code
+
+
 # ---------------------------------------------------------------------------
 # Declaration blocks, mirroring the C kernels' local-variable blocks.
 #
@@ -196,6 +219,78 @@ JACOBIAN_DECLS: list[ResDecl] = [
     ("Q2", "let q2 = p.q2;", []),
 ]
 
+PHYSICAL_RESIDUAL_DECLS: list[ResDecl] = [
+    ("l_alpha", "let l_alpha = p.u[0];", []),
+    ("beta", "let beta = p.u[1];", []),
+    ("l_h", "let l_h = p.u[2];", []),
+    ("l_a", "let l_a = p.u[3];", []),
+    ("psi", "let psi = p.u[4];", []),
+    ("lambda", "let lambda = p.u[5];", []),
+    *(
+        _arr_decls("Dr_u", "d_rho")
+        + _arr_decls("Dz_u", "d_z")
+        + _arr_decls("Drr_u", "d_rho_rho")
+        + _arr_decls("Dzz_u", "d_zz")
+    ),
+    ("Dr_u6", "let dr_u6 = aux[0];", []),
+    ("Dr_u7", "let dr_u7 = aux[1];", []),
+    ("r", "let r = p.rho;", []),
+    ("l", "let l = p.l;", []),
+    ("m", "let m = p.m;", []),
+    ("w", "let w = p.w;", []),
+    ("alpha", "let alpha = l_alpha.exp();", ["l_alpha"]),
+    ("alpha2", "let alpha2 = alpha * alpha;", ["alpha"]),
+    ("h", "let h = l_h.exp();", ["l_h"]),
+    ("h2", "let h2 = h * h;", ["h"]),
+    ("a", "let a = l_a.exp();", ["l_a"]),
+    ("a2", "let a2 = a * a;", ["a"]),
+    ("m2", "let m2 = m * m;", ["m"]),
+    ("wplOmega", "let wpl_omega = w + l * beta;", ["w", "l", "beta"]),
+    ("r2", "let r2 = r * r;", ["r"]),
+    ("rlm1", "let rlm1 = r.powf(l - 1.0);", ["r", "l"]),
+    ("rl", "let rl = rlm1 * r;", ["rlm1", "r"]),
+    ("phi", "let phi = rl * psi;", ["rl", "psi"]),
+    ("phior", "let phior = rlm1 * psi;", ["rlm1", "psi"]),
+    ("phi2", "let phi2 = phi * phi;", ["phi"]),
+    ("phi2or2", "let phi2or2 = phior * phior;", ["phior"]),
+    ("a2_r", "let a2_r = h2 + r2 * lambda;", ["h2", "r2", "lambda"]),
+    ("Q1", "let q1 = p.q1;", []),
+    ("Q2", "let q2 = p.q2;", []),
+]
+
+PHYSICAL_JACOBIAN_DECLS: list[ResDecl] = [
+    *[(f"u{k}", f"let u{k} = p.u[{k - 1}];", []) for k in range(1, 7)],
+    *(
+        _arr_decls("Dr", "d_rho", base=1)
+        + _arr_decls("Dz", "d_z", base=1)
+        + _arr_decls("Drr", "d_rho_rho", base=1)
+        + _arr_decls("Dzz", "d_zz", base=1)
+    ),
+    ("r", "let r = p.rho;", []),
+    ("r2", "let r2 = r * r;", ["r"]),
+    ("l", "let l = p.l;", []),
+    ("m", "let m = p.m;", []),
+    ("w", "let w = p.w;", []),
+    ("alpha", "let alpha = u1.exp();", ["u1"]),
+    ("alpha2", "let alpha2 = alpha * alpha;", ["alpha"]),
+    ("h", "let h = u3.exp();", ["u3"]),
+    ("h2", "let h2 = h * h;", ["h"]),
+    ("a", "let a = u4.exp();", ["u4"]),
+    ("a2", "let a2 = a * a;", ["a"]),
+    ("m2", "let m2 = m * m;", ["m"]),
+    ("psi", "let psi = u5;", ["u5"]),
+    ("lambda", "let lambda = u6;", ["u6"]),
+    ("wplOmega", "let wpl_omega = w + l * u2;", ["w", "l", "u2"]),
+    ("rlm1", "let rlm1 = r.powf(l - 1.0);", ["r", "l"]),
+    ("rl", "let rl = rlm1 * r;", ["rlm1", "r"]),
+    ("phior", "let phior = rlm1 * psi;", ["rlm1", "psi"]),
+    ("phi", "let phi = r * phior;", ["r", "phior"]),
+    ("phi2", "let phi2 = phi * phi;", ["phi"]),
+    ("phi2or2", "let phi2or2 = phior * phior;", ["phior"]),
+    ("Q1", "let q1 = p.q1;", []),
+    ("Q2", "let q2 = p.q2;", []),
+]
+
 
 def referenced_closure(
     exprs: list[sp.Expr],
@@ -243,6 +338,13 @@ _HEADER = """\
 //!   `dw_du(xi, m) * (dF/dw)`).  The CSR scatter itself
 //!   (`aa[col] = sum_k coeff_k * jacobian[row][5*(g-1)+k]` per stencil
 //!   point) is assembly-side code (`rbs-elliptic::assembly`).
+//! * `residual_physical` / `jacobian_physical` take the physical jet
+//!   (`JetPoint`: values and physical derivatives, plus `rho`): the
+//!   unscaled brackets `R_k` and `dR_i/d(jet)` (columns
+//!   `5*g + [value, d_rho, d_z, d_rho_rho, d_zz]`, column `30` is
+//!   `dR_i/dw` with no `dw/dxi` factor).  `JACOBIAN_STRUCTURE` is the
+//!   SymPy-structural nonzero pattern of `jacobian_physical`, and
+//!   `JET_COMPONENTS` names the five jet components in that column order.
 //!
 //! Numeric parity is pinned by `tests/fixtures/kernel_parity.txt`
 //! (`SymPy`-evaluated reference states; `cargo test -p rbs-elliptic`).
@@ -278,6 +380,30 @@ def emit_kernels_rs() -> str:
             else:
                 entries.append(rust_expr(e))
         jac_strs.append(entries)
+
+    # --- physical-jet residual (JetPoint namespace, unscaled brackets) ---
+    phys_res_decls = referenced_closure(res, PHYSICAL_RESIDUAL_DECLS)
+    phys_res_strs = [rust_float_expr(e) for e in res]
+
+    # --- physical-jet Jacobian (unscaled; no step fold, no dw/dxi) ---
+    jac_phys = ss.physical_jacobian()
+    phys_jac_decls = referenced_closure(
+        [e for row in jac_phys for e in row], PHYSICAL_JACOBIAN_DECLS
+    )
+    phys_jac_strs: list[list[str]] = []
+    jac_structure_strs: list[list[str]] = []
+    for row in jac_phys:
+        phys_entries: list[str] = []
+        structure_entries: list[str] = []
+        for e in row:
+            if e == 0:
+                phys_entries.append("0.0")
+                structure_entries.append("false")
+            else:
+                phys_entries.append(rust_float_expr(e))
+                structure_entries.append("true")
+        phys_jac_strs.append(phys_entries)
+        jac_structure_strs.append(structure_entries)
 
     parts: list[str] = []
     parts.append(_HEADER)
@@ -353,6 +479,53 @@ pub struct ResidualPoint {
     res_body.append("    ]")
     res_body.append("}")
     parts.append("\n".join(res_body))
+    parts.append(
+        """\
+/// Point-local inputs of [`residual_physical`] and [`jacobian_physical`]
+/// (the physical jet: grid values and physical derivatives at one point).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JetPoint {
+    /// Grid values `u1..u6`.
+    pub u: [f64; 6],
+    /// Physical radial derivatives `d_rho u1..u6`.
+    pub d_rho: [f64; 6],
+    /// Physical axial derivatives `d_z u1..u6`.
+    pub d_z: [f64; 6],
+    /// Physical second radial derivatives `d_rho_rho u1..u6`.
+    pub d_rho_rho: [f64; 6],
+    /// Physical second axial derivatives `d_zz u1..u6`.
+    pub d_zz: [f64; 6],
+    /// Radial coordinate `rho`.
+    pub rho: f64,
+    /// Azimuthal number.
+    pub l: f64,
+    /// Scalar-field mass.
+    pub m: f64,
+    /// Physical frequency.
+    pub w: f64,
+    /// Regularization coefficient (the C kernels hard-code `Q1 = 1.0`).
+    pub q1: f64,
+    /// Regularization coefficient (the C kernels hard-code `Q2 = 1.0`).
+    pub q2: f64,
+}
+"""
+    )
+    phys_res_body = [
+        "/// Evaluate the six residual brackets `R_k` at one grid point from",
+        "/// the physical jet, unscaled (no cell area, no rescale, no step",
+        "/// factor). `aux` is `[Dr_u6, Dr_u7]`: the radial derivatives of",
+        "/// the lambda equation's regularization auxiliaries, precomputed",
+        "/// by the assembly.",
+        "#[must_use]",
+        "pub fn residual_physical(p: &JetPoint, aux: [f64; 2]) -> [f64; GNUM] {",
+        _emit_decl_block(phys_res_decls, "Point-local inputs and derived locals"),
+        "    [",
+    ]
+    for expr in phys_res_strs:
+        phys_res_body.append(f"        {expr},")
+    phys_res_body.append("    ]")
+    phys_res_body.append("}")
+    parts.append("\n".join(phys_res_body))
     parts.append(
         """\
 /// Point-local inputs of [`residual_boundary`] (mirroring the `rhs_bdry`
@@ -462,6 +635,36 @@ pub struct JacobianPoint {
         jac_body.append("        [" + ", ".join(row) + "],")
     jac_body += ["    ]", "}"]
     parts.append("\n".join(jac_body))
+    phys_consts = [
+        "/// Names of the five physical-jet components, in the column order",
+        "/// used within each field's block of five in [`jacobian_physical`].",
+        'pub const JET_COMPONENTS: [&str; 5] = ["value", "d_rho", "d_z", "d_rho_rho", "d_zz"];',
+        "",
+        "/// Structural nonzeros of [`jacobian_physical`]: entry `[i][c]` is",
+        "/// true iff the `SymPy` expression for that partial derivative of",
+        "/// `R_i` is not identically zero.",
+        "pub const JACOBIAN_STRUCTURE: [[bool; JAC_COLS]; GNUM] = [",
+    ]
+    for row in jac_structure_strs:
+        phys_consts.append("    [" + ", ".join(row) + "],")
+    phys_consts.append("];")
+    parts.append("\n".join(phys_consts))
+    phys_jac_body = [
+        "/// Evaluate the physical-jet Jacobian at one grid point: row `i` is",
+        "/// the residual bracket of field `i`, column `5*g + k` is",
+        "/// `dR_i/d(jet_k)` of field `g` for",
+        "/// `k in [value, d_rho, d_z, d_rho_rho, d_zz]`, and column `30` is",
+        "/// `dR_i/dw` (not pre-multiplied by `dw/dxi`). There is no step",
+        "/// factor and no rescale.",
+        "#[must_use]",
+        "pub fn jacobian_physical(p: &JetPoint) -> [[f64; JAC_COLS]; GNUM] {",
+        _emit_decl_block(phys_jac_decls, "Point-local inputs and derived locals"),
+        "    [",
+    ]
+    for row in phys_jac_strs:
+        phys_jac_body.append("        [" + ", ".join(row) + "],")
+    phys_jac_body += ["    ]", "}"]
+    parts.append("\n".join(phys_jac_body))
     return "\n\n".join(parts) + "\n"
 
 
@@ -481,8 +684,9 @@ def emit_mod_rs() -> str:
 pub mod kernels;
 
 pub use kernels::{
-    jacobian_subtypes, residual_boundary, residual_interior, BoundaryPoint,
-    JacobianPoint, ResidualPoint, GNUM, JAC_COLS, SUBTYPES_PER_FIELD,
+    jacobian_physical, jacobian_subtypes, residual_boundary, residual_interior,
+    residual_physical, BoundaryPoint, JacobianPoint, JetPoint, ResidualPoint, GNUM,
+    JAC_COLS, JACOBIAN_STRUCTURE, JET_COMPONENTS, SUBTYPES_PER_FIELD,
 };
 """
 
@@ -630,6 +834,113 @@ def _jacobian_reference() -> tuple[list[sp.Symbol], Callable[..., list[list[floa
         vals = flat[i * len(jac[0]) : (i + 1) * len(jac[0])]
         vals[6 * 5] = dw_dxi * vals[6 * 5]  # omega column chain rule
         rows.append(list(vals))
+    fn: Callable[..., list[list[float]]] = sp.lambdify(args, rows, modules="math")
+    return args, fn
+
+
+def _physical_residual_reference() -> tuple[list[sp.Symbol], Callable[..., list[float]]]:
+    """Lambdified physical residual brackets over the JetPoint inputs."""
+    u = _in_symbols([f"u{i}" for i in range(6)])
+    d_rho = _in_symbols([f"d_rho{i}" for i in range(6)])
+    d_z = _in_symbols([f"d_z{i}" for i in range(6)])
+    d_rho_rho = _in_symbols([f"d_rho_rho{i}" for i in range(6)])
+    d_zz = _in_symbols([f"d_zz{i}" for i in range(6)])
+    aux = _in_symbols(["aux0", "aux1"])
+    rho, l, m, w, q1, q2 = _in_symbols(["rho", "l", "m", "w", "q1", "q2"])
+    args = [*u, *d_rho, *d_z, *d_rho_rho, *d_zz, *aux, rho, l, m, w, q1, q2]
+
+    _s, res = ss.rhs_residuals()
+    # Definitions mirroring the emitted Rust declaration block.
+    alpha, h, a = sp.exp(u[0]), sp.exp(u[2]), sp.exp(u[3])
+    rlm1 = rho ** (l - 1)
+    rl = rlm1 * rho
+    phi = rl * u[4]
+    phior = rlm1 * u[4]
+    subs = {
+        "l_alpha": u[0],
+        "beta": u[1],
+        "l_h": u[2],
+        "l_a": u[3],
+        "psi": u[4],
+        "lambda": u[5],
+        "alpha": alpha,
+        "alpha2": alpha * alpha,
+        "h2": h * h,
+        "a2": a * a,
+        "m2": m * m,
+        "wplOmega": w + l * u[1],
+        "r": rho,
+        "r2": rho * rho,
+        "rlm1": rlm1,
+        "rl": rl,
+        "phi": phi,
+        "phior": phior,
+        "phi2": phi * phi,
+        "phi2or2": phior * phior,
+        "a2_r": h * h + rho * rho * u[5],
+        "Q1": q1,
+        "Q2": q2,
+        "Dr_u6": aux[0],
+        "Dr_u7": aux[1],
+    }
+    subs.update({f"Dr_u{k}": d_rho[k] for k in range(6)})
+    subs.update({f"Dz_u{k}": d_z[k] for k in range(6)})
+    subs.update({f"Drr_u{k}": d_rho_rho[k] for k in range(6)})
+    subs.update({f"Dzz_u{k}": d_zz[k] for k in range(6)})
+    res_sub = _subs_by_name(res, subs)
+    # Brackets only: no rescale and no step factor.
+    fn: Callable[..., list[float]] = sp.lambdify(args, res_sub, modules="math")
+    return args, fn
+
+
+def _physical_jacobian_reference() -> tuple[list[sp.Symbol], Callable[..., list[list[float]]]]:
+    """Lambdified 6x31 physical-jet Jacobian over the JetPoint inputs."""
+    u = _in_symbols([f"u{k}" for k in range(1, 7)])
+    d_rho = _in_symbols([f"drho{k}" for k in range(1, 7)])
+    d_z = _in_symbols([f"dz{k}" for k in range(1, 7)])
+    d_rho_rho = _in_symbols([f"drhorho{k}" for k in range(1, 7)])
+    d_zz = _in_symbols([f"dzz{k}" for k in range(1, 7)])
+    rho, l, m, w, q1, q2 = _in_symbols(["rho", "l", "m", "w", "q1", "q2"])
+    args = [*u, *d_rho, *d_z, *d_rho_rho, *d_zz, rho, l, m, w, q1, q2]
+
+    jac_phys = ss.physical_jacobian()
+    # Definitions mirroring the emitted Rust declaration block.
+    r_ = rho
+    rlm1 = r_ ** (l - 1)
+    rl = rlm1 * r_
+    phior = rlm1 * u[4]
+    phi = r_ * phior
+    alpha, h, a = sp.exp(u[0]), sp.exp(u[2]), sp.exp(u[3])
+    subs = {
+        "r": r_,
+        "r2": r_ * r_,
+        "m2": m * m,
+        "w": w,
+        "l": l,
+        "alpha2": alpha * alpha,
+        "h2": h * h,
+        "a2": a * a,
+        "psi": u[4],
+        "lambda": u[5],
+        "wplOmega": w + l * u[1],
+        "rlm1": rlm1,
+        "rl": rl,
+        "phior": phior,
+        "phi": phi,
+        "phi2": phi * phi,
+        "phi2or2": phior * phior,
+        "Q1": q1,
+        "Q2": q2,
+    }
+    subs.update({f"Dr{k}": d_rho[k - 1] for k in range(1, 7)})
+    subs.update({f"Dz{k}": d_z[k - 1] for k in range(1, 7)})
+    subs.update({f"Drr{k}": d_rho_rho[k - 1] for k in range(1, 7)})
+    subs.update({f"Dzz{k}": d_zz[k - 1] for k in range(1, 7)})
+    flat = _subs_by_name([e for row in jac_phys for e in row], subs)
+    rows: list[list[sp.Expr]] = []
+    for i in range(len(jac_phys)):
+        rows.append(list(flat[i * len(jac_phys[0]) : (i + 1) * len(jac_phys[0])]))
+    # No dw/dxi factor: the omega column is dR/dw itself.
     fn: Callable[..., list[list[float]]] = sp.lambdify(args, rows, modules="math")
     return args, fn
 
@@ -811,6 +1122,138 @@ def emit_fixture() -> str:
         for key, v in zip(
             ["r", "z", "dr", "dz", "l", "m", "w", "rescale"],
             inputs[18:26],
+            strict=True,
+        ):
+            lines.append(f"{key} {v!r}")
+        lines.append("expect " + _fmt(expect))
+
+    # --- physical-jet states (transformed from the states above; the RNG
+    # stream is untouched, so every section above stays byte-identical) ---
+    _pr_args, phys_res_fn = _physical_residual_reference()
+    _pj_args, phys_jac_fn = _physical_jacobian_reference()
+
+    phys_res_states: list[
+        tuple[
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            float,
+            float,
+            float,
+            float,
+            float,
+            float,
+            list[float],
+        ]
+    ] = []
+    for inputs, _expect in res_states:
+        u = inputs[0:6]
+        d_rho = inputs[6:12]
+        d_z = inputs[12:18]
+        d_rho_rho = inputs[18:24]
+        d_zz = inputs[24:30]
+        aux = inputs[30:32]
+        rho, ell, mass, omega, q1, q2 = (
+            inputs[34],
+            inputs[35],
+            inputs[36],
+            inputs[37],
+            inputs[38],
+            inputs[39],
+        )
+        expect_phys = [
+            float(v)
+            for v in phys_res_fn(
+                *u, *d_rho, *d_z, *d_rho_rho, *d_zz, *aux, rho, ell, mass, omega, q1, q2
+            )
+        ]
+        if all(v == v and abs(v) != float("inf") for v in expect_phys):
+            phys_res_states.append(
+                (u, d_rho, d_z, d_rho_rho, d_zz, aux, rho, ell, mass, omega, q1, q2, expect_phys)
+            )
+    lines.append(f"residual_physical {len(phys_res_states)}")
+    for (
+        u,
+        d_rho,
+        d_z,
+        d_rho_rho,
+        d_zz,
+        aux,
+        rho,
+        ell,
+        mass,
+        omega,
+        q1,
+        q2,
+        expect,
+    ) in phys_res_states:
+        for key, chunk in zip(
+            ["u", "d_rho", "d_z", "d_rho_rho", "d_zz"],
+            [u, d_rho, d_z, d_rho_rho, d_zz],
+            strict=True,
+        ):
+            lines.append(f"{key} " + _fmt(chunk))
+        lines.append("aux " + _fmt(aux))
+        for key, v in zip(
+            ["rho", "l", "m", "w", "q1", "q2"],
+            [rho, ell, mass, omega, q1, q2],
+            strict=True,
+        ):
+            lines.append(f"{key} {v!r}")
+        lines.append("expect " + _fmt(expect))
+
+    phys_jac_states: list[
+        tuple[
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            float,
+            float,
+            float,
+            float,
+            float,
+            float,
+            list[float],
+        ]
+    ] = []
+    for inputs, _expect in jac_states:
+        u = inputs[0:6]
+        dr = inputs[31]
+        dz = inputs[32]
+        d_rho = [v / dr for v in inputs[6:12]]
+        d_z = [v / dz for v in inputs[12:18]]
+        d_rho_rho = [v / (dr * dr) for v in inputs[18:24]]
+        d_zz = [v / (dz * dz) for v in inputs[24:30]]
+        rho = inputs[30] * dr
+        ell, mass, omega, q1, q2 = (
+            inputs[33],
+            inputs[34],
+            inputs[35],
+            inputs[37],
+            inputs[38],
+        )
+        mat = phys_jac_fn(*u, *d_rho, *d_z, *d_rho_rho, *d_zz, rho, ell, mass, omega, q1, q2)
+        flat_phys = [float(v) for row in mat for v in row]
+        if all(v == v and abs(v) != float("inf") for v in flat_phys):
+            phys_jac_states.append(
+                (u, d_rho, d_z, d_rho_rho, d_zz, rho, ell, mass, omega, q1, q2, flat_phys)
+            )
+    lines.append(f"jacobian_physical {len(phys_jac_states)}")
+    for u, d_rho, d_z, d_rho_rho, d_zz, rho, ell, mass, omega, q1, q2, expect in phys_jac_states:
+        for key, chunk in zip(
+            ["u", "d_rho", "d_z", "d_rho_rho", "d_zz"],
+            [u, d_rho, d_z, d_rho_rho, d_zz],
+            strict=True,
+        ):
+            lines.append(f"{key} " + _fmt(chunk))
+        for key, v in zip(
+            ["rho", "l", "m", "w", "q1", "q2"],
+            [rho, ell, mass, omega, q1, q2],
             strict=True,
         ):
             lines.append(f"{key} {v!r}")

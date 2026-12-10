@@ -11,6 +11,7 @@
 pub mod kernels;
 
 pub use kernels::{
-    jacobian_subtypes, residual_boundary, residual_interior, BoundaryPoint,
-    JacobianPoint, ResidualPoint, GNUM, JAC_COLS, SUBTYPES_PER_FIELD,
+    jacobian_physical, jacobian_subtypes, residual_boundary, residual_interior,
+    residual_physical, BoundaryPoint, JacobianPoint, JetPoint, ResidualPoint, GNUM,
+    JAC_COLS, JACOBIAN_STRUCTURE, JET_COMPONENTS, SUBTYPES_PER_FIELD,
 };
