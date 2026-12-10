@@ -5,8 +5,8 @@
 
 use std::time::Instant;
 
-use rbs_core::fields::NUM_FIELDS;
-use rbs_elliptic::assembly::{assemble_jacobian, ProblemParams, Workspace};
+use rbs_core::field::{Field, FieldSet};
+use rbs_elliptic::assembly::{Assembler, ProblemParams};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonStatus};
 use rbs_elliptic::omega::omega_calc;
 use rbs_linalg::faer_lu::FaerSparseLu;
@@ -42,9 +42,14 @@ fn krylov(preconditioner: Preconditioner, tolerance: f64) -> BlockFieldKrylov {
     })
 }
 
+/// The Jacobian at a loaded state.
+///
+/// `state::load` already assembled the residual on this grid and state,
+/// so the assembly cannot fail here; a panic is a bug in the spike.
 fn jacobian(s: &NearFoldState, params: &ProblemParams) -> CsrMatrix {
-    let mut ws = Workspace::new(&s.grid);
-    assemble_jacobian(&s.grid, &s.state.fields, params, &mut ws)
+    Assembler::new(&s.grid)
+        .and_then(|mut assembler| assembler.jacobian(&s.state.fields, params))
+        .expect("load() already assembled on this grid")
 }
 
 fn norm(v: &[f64]) -> f64 {
@@ -323,7 +328,7 @@ pub fn newton(
         let pin = target.grid.idx(pin_r, pin_z);
         for &p in preconditioners {
             let mut state = start.state.clone();
-            state.fields.set(4, pin, target.state.fields.at(4, pin));
+            state.fields[Field::Psi][pin] = target.state.fields[Field::Psi][pin];
             let mut solver = Counting {
                 inner: krylov(p, 1e-8),
                 krylov_iterations: 0,
@@ -370,16 +375,16 @@ pub fn newton(
 /// only interior points count.
 fn field_difference(
     target: &NearFoldState,
-    fields: &rbs_core::fields::FieldSet,
+    fields: &FieldSet,
     ghosts: bool,
 ) -> (f64, &'static str) {
-    const NAMES: [&str; NUM_FIELDS] = ["log_alpha", "beta", "log_h", "log_a", "psi", "lambda"];
+    const NAMES: [&str; Field::COUNT] = ["log_alpha", "beta", "log_h", "log_a", "psi", "lambda"];
     let grid = &target.grid;
     let g = grid.ghost();
     let mut worst = (0.0_f64, NAMES[0]);
     for (k, name) in NAMES.iter().enumerate() {
-        let c = target.state.fields.field(k);
-        let u = fields.field(k);
+        let c = &target.state.fields[Field::ALL[k]];
+        let u = &fields[Field::ALL[k]];
         let scale = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let mut diff = 0.0_f64;
         for i in 0..grid.nr_total() {
