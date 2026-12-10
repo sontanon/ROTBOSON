@@ -79,7 +79,7 @@ LinearSolver trait (rbs-linalg)
 
 | Variant | What | Use |
 |---|---|---|
-| `BorderedBlockJacobi` | The pinned field's block (ψ) is factored together with the ξ column and the constraint row, as one (dim+1) block. | **Fixed-φ solves: always.** The A0.5 verdict. |
+| `BorderedBlockJacobi` | The pinned field's block (ψ) is factored together with the ξ column and the constraint row, as one (dim+1) block. | **The default.** Fixed-φ solves: always (the A0.5 verdict). |
 | `BlockJacobi` | Plain block diagonal; identity on ξ. | Not for fixed-φ: it fails at converged states, because the ψ block is singular at every solution. |
 | `BlockGaussSeidel` | Forward substitution over the lower block couplings. | Fails for the same reason. Kept for comparison. |
 
@@ -136,7 +136,7 @@ None of these exist yet.
 - **A1: a precision parameter.** fp64 residuals always; fp32 optional for the preconditioner factors.
 - **A1: stencil order as a parameter.** `rbs-core` already supports any even order and mapped axes (§3); the assembly and its boundary rows are still order 4 and uniform.
 - **NR-24: exact λ rows.** The Jacobian's λ rows use the order-p regularization chain while the residual uses order p + 2 (as in the C), so they are not the exact derivative of F. NR-24 makes them exact.
-- **A1: make `BorderedBlockJacobi` the default** for fixed-φ. Add ψ deflation for fixed-ω.
+- **A1: ψ deflation for fixed-ω.** The bordered ψ block is singular again in fixed-ω mode (`docs/notes/bordered-omega-system.md` §6).
 - **A2:** the solver-facing half of `rbs-driver`, which replaces `tools/sweep_driver.py`.
 - **A3:** rayon parallelism over blocks and assembly.
 - **A5:** compactification, and stencil orders 6 and 8, on the mapped-grid abstraction.

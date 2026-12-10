@@ -28,7 +28,7 @@ use rbs_core::stencil::Order;
 use rbs_elliptic::assembly::{Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::omega::inverse_omega_calc;
-use rbs_linalg::block_field::{BlockFieldKrylov, BlockKrylovConfig};
+use rbs_linalg::block_field::{BlockFieldKrylov, BlockKrylovConfig, Preconditioner};
 use rbs_linalg::{CsrMatrix, LinearSolver};
 use std::io::Write;
 use std::time::Instant;
@@ -544,6 +544,9 @@ fn run_blocknk(
         tolerance: tol,
         equilibrate_blocks: equilibrate,
         strict: true,
+        // The preconditioner of the recorded backend measurements
+        // (REPORT-BACKEND.md); the library default changed in NR-23.
+        preconditioner: Preconditioner::BlockJacobi,
         ..BlockKrylovConfig::default()
     });
 

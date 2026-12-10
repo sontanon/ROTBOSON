@@ -115,13 +115,17 @@ pub enum Preconditioner {
     /// `M = blockdiag(D, 1)`: field blocks only, identity on the
     /// frequency slot. FGMRES recovers the column, the row and all
     /// cross-field couplings.
-    #[default]
     BlockJacobi,
     /// Block Jacobi, except that the pinned field's block is factored
     /// together with the frequency slot: `[D_gg b_g; c_gᵀ c_w]`, of size
     /// `dim + 1`, where `g` is the field of the constraint row's entries
     /// (ψ in fixed-φ mode). In fixed-ω mode (`c = 0`), `g` is the field
     /// with the largest frequency column. Same cost as block Jacobi.
+    ///
+    /// The default: it is the only variant that converges at fixed-φ
+    /// states near the fold (the A0.5 verdict,
+    /// `docs/notes/bordered-omega-system.md`).
+    #[default]
     BorderedBlockJacobi,
     /// `M` = the block lower triangle of `A` (forward substitution over
     /// the fields), identity on the frequency slot. Extra cost: the
@@ -139,7 +143,7 @@ impl Default for BlockKrylovConfig {
             equilibrate_blocks: true,
             symmetric_tol: 1e-10,
             strict: true,
-            preconditioner: Preconditioner::BlockJacobi,
+            preconditioner: Preconditioner::BorderedBlockJacobi,
         }
     }
 }
@@ -1576,6 +1580,7 @@ mod tests {
         let mut jacobi = BlockFieldKrylov::new(BlockKrylovConfig {
             nfields: 2,
             strict: false,
+            preconditioner: Preconditioner::BlockJacobi,
             ..BlockKrylovConfig::default()
         });
         let jacobi_iterations = jacobi
