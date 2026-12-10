@@ -2945,4 +2945,204 @@ mod tests {
             );
         }
     }
+
+    /// The v2-native Jacobian agrees bitwise with the facade Jacobian.
+    #[test]
+    fn v2_jacobian_matches_the_facade() {
+        let grid = Grid2d::new(12, 12, 2, 0.25, 0.25);
+        let params = smoke_params();
+        let state = entrywise_state(&grid, true);
+        let grid_v2 = uniform_grid_from_v1(&grid).unwrap();
+        let mut fields_v2 = FieldSetV2::zeros(&grid_v2);
+        fields_v2
+            .as_mut_slice()
+            .copy_from_slice(state.fields.as_slice());
+        let mut assembler = Assembler::new(&grid_v2).unwrap();
+        let v2 = assembler.jacobian(&fields_v2, &params).unwrap();
+        let mut ws = Workspace::new(&grid);
+        let facade_jac = assemble_jacobian(&grid, &state.fields, &params, &mut ws);
+        assert_eq!(v2.row_ptrs, facade_jac.row_ptrs);
+        assert_eq!(v2.col_inds, facade_jac.col_inds);
+        assert_eq!(v2.vals, facade_jac.vals);
+    }
+
+    /// The v2 Jacobian API returns its errors instead of panicking.
+    #[test]
+    fn jacobian_errors_are_returned() {
+        let params = smoke_params();
+        let grid_v2_12 = uniform_grid_from_v1(&Grid2d::new(12, 12, 2, 0.25, 0.25)).unwrap();
+        let mut assembler_12 = Assembler::new(&grid_v2_12).unwrap();
+        let pattern_12 = JacobianPattern::new(&grid_v2_12, &params).unwrap();
+        let fields_12 = FieldSetV2::zeros(&grid_v2_12);
+        // (a) A values slice one shorter than the pattern's nnz.
+        let mut short = vec![0.0; pattern_12.nnz() - 1];
+        assert!(matches!(
+            assembler_12.jacobian_values_into(&pattern_12, &fields_12, &params, &mut short),
+            Err(AssemblyError::Length { .. })
+        ));
+        // (b) A pattern built for totals 12 with an assembler for totals 14.
+        let grid_v2_14 = uniform_grid_from_v1(&Grid2d::new(14, 14, 2, 0.25, 0.25)).unwrap();
+        let mut assembler_14 = Assembler::new(&grid_v2_14).unwrap();
+        let fields_14 = FieldSetV2::zeros(&grid_v2_14);
+        let mut vals = vec![0.0; pattern_12.nnz()];
+        assert!(assembler_14
+            .jacobian_values_into(&pattern_12, &fields_14, &params, &mut vals)
+            .is_err());
+        // (c) A fixed-phi anchor outside the interior grid.
+        let bad_params = ProblemParams {
+            fixed_phi: Some((0, 0)),
+            ..smoke_params()
+        };
+        assert!(matches!(
+            JacobianPattern::new(&grid_v2_12, &bad_params),
+            Err(AssemblyError::FixedPhiOutsideInterior { .. })
+        ));
+        // (d) An order-6 grid.
+        let rho_6 = Axis::new(
+            12,
+            CoreMap::Uniform { step: 0.25 },
+            Edge::Symmetry,
+            Edge::Outer,
+            Order::Six,
+        )
+        .unwrap();
+        let z_6 = Axis::new(
+            12,
+            CoreMap::Uniform { step: 0.25 },
+            Edge::Symmetry,
+            Edge::Outer,
+            Order::Six,
+        )
+        .unwrap();
+        let grid_6 = Grid2dV2::new(rho_6, z_6, Order::Six).unwrap();
+        assert!(matches!(
+            JacobianPattern::new(&grid_6, &params),
+            Err(AssemblyError::UnsupportedOrder(_))
+        ));
+    }
+
+    /// On a sinh-mapped grid, the interior stencil rows of the
+    /// Jacobian are the residual derivative: this exercises the
+    /// mapped `D1 = a_rho (P1 iota - P3 kappa)` and
+    /// `D3 = a_rhorho P3 iota^2` terms, which are `iota = 1`,
+    /// `kappa = 0` on every uniform guard grid. The public fill
+    /// refuses mapped grids (their boundary rows are uniform-only,
+    /// S4), so the product uses the unguarded inner fill and the
+    /// comparison skips its boundary rows.
+    #[test]
+    fn interior_jacobian_is_the_residual_derivative_on_a_mapped_grid() {
+        let map = CoreMap::Sinh {
+            scale: 1.0,
+            width: 0.5,
+        };
+        let rho = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
+        let z = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
+        let grid = Grid2dV2::new(rho, z, Order::Four).unwrap();
+        let params = smoke_params();
+        let ghost = grid.ghost();
+        let (nr, nz) = (grid.nr_total(), grid.nz_total());
+        let dim = grid.dim();
+        let wr = std::f64::consts::FRAC_PI_4;
+        let wz = std::f64::consts::FRAC_PI_4;
+        // A smooth, parity-even state with ghosts filled.
+        let amps = [0.05, 0.03, 0.04, 0.06, 0.02, 0.01];
+        let mut fields = FieldSetV2::zeros(&grid);
+        for (k, &amp) in amps.iter().enumerate() {
+            let field = Field::ALL[k];
+            for i in ghost..nr {
+                let r = grid.rho().coordinate()[i];
+                for j in ghost..nz {
+                    let zc = grid.z().coordinate()[j];
+                    fields[field][grid.idx(i, j)] = amp * (wr * r).cos() * (wz * zc).cos();
+                }
+            }
+        }
+        fields.fill_ghosts(&grid).unwrap();
+        // A smooth, parity-even perturbation with ghosts filled.
+        let mut seed = 0x1234_5678_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut e_fields = FieldSetV2::zeros(&grid);
+        for k in 0..GNUM {
+            let amp_e = 1e-3 * next();
+            let field = Field::ALL[k];
+            for i in ghost..nr {
+                let r = grid.rho().coordinate()[i];
+                for j in ghost..nz {
+                    let zc = grid.z().coordinate()[j];
+                    e_fields[field][grid.idx(i, j)] = amp_e * (wr * r).cos() * (wz * zc).cos();
+                }
+            }
+        }
+        e_fields.fill_ghosts(&grid).unwrap();
+        let mut e = vec![0.0; GNUM * dim + 1];
+        e[..GNUM * dim].copy_from_slice(e_fields.as_slice());
+
+        let pattern = JacobianPattern::new(&grid, &params).unwrap();
+        let mut assembler = Assembler::new(&grid).unwrap();
+        let mut vals = vec![0.0; pattern.nnz()];
+        assembler
+            .jacobian_values_into_inner(&pattern, &fields, &params, &mut vals)
+            .unwrap();
+        let jac = CsrMatrix {
+            nrows: pattern.nrows,
+            ncols: pattern.ncols,
+            row_ptrs: pattern.row_ptrs.clone(),
+            col_inds: pattern.col_inds.clone(),
+            vals,
+        };
+        let jac_e = jac.matvec(&e);
+
+        let eps = 1e-6;
+        let mut fields_plus = fields.clone();
+        let mut fields_minus = fields.clone();
+        for idx in 0..GNUM * dim {
+            fields_plus.as_mut_slice()[idx] += eps * e[idx];
+            fields_minus.as_mut_slice()[idx] -= eps * e[idx];
+        }
+        let f_plus = assembler.residual(&fields_plus, &params).unwrap();
+        let f_minus = assembler.residual(&fields_minus, &params).unwrap();
+
+        // Only the stencil rows of fields 0..=4: on those rows the
+        // Jacobian is the exact directional derivative (the lambda
+        // rows carry the order-gap slack of the FD tests, and the
+        // unguarded fill's boundary rows are uniform-only).
+        let mut worst = 0.0_f64;
+        let mut worst_row = 0usize;
+        let mut worst_jac_e = 0.0_f64;
+        let mut worst_fd = 0.0_f64;
+        let mut checked = 0usize;
+        for plan in &pattern.plan {
+            if !matches!(plan.kind, RowKind::Stencil { .. }) {
+                continue;
+            }
+            let row = plan.row;
+            if row >= 5 * dim {
+                continue;
+            }
+            checked += 1;
+            let fd = -((f_plus[row] - f_minus[row]) / (2.0 * eps));
+            let dev = (jac_e[row] - fd).abs() / (fd.abs() + jac_e[row].abs() + 1e-12);
+            if dev > worst {
+                worst = dev;
+                worst_row = row;
+                worst_jac_e = jac_e[row];
+                worst_fd = fd;
+            }
+        }
+        assert!(checked > 0, "no stencil rows were checked");
+        let (worst_field, worst_cell) = (worst_row / dim, worst_row % dim);
+        assert!(
+            worst < 5e-4,
+            "mapped stencil rows: worst relative deviation {worst} at row \
+             {worst_row} (field {worst_field}, i={}, j={}); jac_e={worst_jac_e:e}, \
+             fd={worst_fd:e}",
+            worst_cell / nz,
+            worst_cell % nz
+        );
+    }
 }
