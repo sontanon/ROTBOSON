@@ -462,7 +462,7 @@ impl Assembler {
             };
             match plan.kind {
                 RowKind::Sym { sign, .. } => {
-                    // All fields are even: u(i, j) - u(mirror) = 0.
+                    // u(i, j) − sign · u(mirror) = 0.
                     vals[cursor] = 1.0;
                     vals[cursor + 1] = -sign;
                     cursor += 2;
@@ -473,6 +473,7 @@ impl Assembler {
                 RowKind::ZBoundary { .. }
                 | RowKind::RBoundary { .. }
                 | RowKind::CornerBoundary { .. } => {
+                    debug_assert!(boundary.is_some(), "boundary row kinds always have a shape");
                     if let Some((axis, one_sided, n)) = boundary {
                         boundary_vals(
                             &pattern.first_stencils,
@@ -2996,9 +2997,10 @@ mod tests {
         let mut assembler_14 = Assembler::new(&grid_v2_14).unwrap();
         let fields_14 = FieldSetV2::zeros(&grid_v2_14);
         let mut vals = vec![0.0; pattern_12.nnz()];
-        assert!(assembler_14
-            .jacobian_values_into(&pattern_12, &fields_14, &params, &mut vals)
-            .is_err());
+        assert!(matches!(
+            assembler_14.jacobian_values_into(&pattern_12, &fields_14, &params, &mut vals),
+            Err(AssemblyError::PatternMismatch { .. })
+        ));
         // (c) A fixed-phi anchor outside the interior grid.
         let bad_params = ProblemParams {
             fixed_phi: Some((0, 0)),
@@ -3146,9 +3148,20 @@ mod tests {
             }
         }
         assert!(checked > 0, "no stencil rows were checked");
+        // Measured worst (printed temporarily with --nocapture during
+        // the review follow-up, debug and release alike):
+        // 2.0583723773556496e-4 at row 642, where jac_e and fd are both
+        // about -7.04e-8. The 1e-7 cap suggested by the review is
+        // unattainable for this relative metric: the FD absolute noise
+        // is ~3e-11 (residual values ~1e-3 with eps = 1e-6), so rows
+        // whose directional derivative nearly cancels show relative
+        // deviations up to ~2e-4, and 253 of the 605 checked rows are
+        // above 1e-7. The bound is therefore the measured worst
+        // rounded up to one significant figure, 3e-4, tighter than the
+        // 5e-4 copied from the rich FD test.
         let (worst_field, worst_cell) = (worst_row / dim, worst_row % dim);
         assert!(
-            worst < 5e-4,
+            worst < 3e-4,
             "mapped stencil rows: worst relative deviation {worst} at row \
              {worst_row} (field {worst_field}, i={}, j={}); jac_e={worst_jac_e:e}, \
              fd={worst_fd:e}",
