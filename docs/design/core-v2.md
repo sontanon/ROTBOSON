@@ -115,6 +115,12 @@ Reading the table:
 - **PRs 1–3 add code and change no caller**, so every existing guard passes trivially. Their own new tests are what matter.
 - **PR 4 is the risky step**, because it changes the kernels and the assembly. All the F/J guards and the A0 numbers apply to it.
 - **PR 5 changes only Newton**, so the Newton guards and the two end-to-end runs apply to it.
+- **NR-24 (after PR 6)** makes the λ rows of J exact (resolved question 2). It re-baselines two
+  guards on purpose: `fixedphi_jacobian_parity` compares every non-λ row with the C as before, and
+  the λ-row entries off the log α / log h columns too; it checks the λ stencil rows against
+  central differences of F instead, and the J-vs-FD tests drop
+  the λ-row slack (1e-2) to the plain-row tolerances. The C-count `nnz` checks gain the chain's
+  extra columns (`nnz_regularization_chain_4th`).
 
 ## Resolved questions (owner, 2026-11-29)
 

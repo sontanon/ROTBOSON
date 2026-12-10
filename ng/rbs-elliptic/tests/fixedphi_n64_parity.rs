@@ -43,7 +43,9 @@
 use rbs_core::field::{Field, FieldSet};
 use rbs_core::mesh::Grid2d;
 use rbs_core::stencil::Order;
-use rbs_elliptic::assembly::{nnz_jacobian_4th, Assembler, JacobianPattern, ProblemParams};
+use rbs_elliptic::assembly::{
+    nnz_jacobian_4th, nnz_regularization_chain_4th, Assembler, JacobianPattern, ProblemParams,
+};
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonStatus};
 use rbs_linalg::faer_lu::FaerSparseLu;
@@ -199,10 +201,14 @@ fn n64_l1_fixedphi_fixed_point_seeded_matches_the_c_oracle() {
     let params = fixedphi_params(rbs_elliptic::omega::inverse_omega_calc(fix.omega, 1.0));
     let mut state = oracle_seeded_state(&grid);
 
-    // The pattern with the pin column: total nnz must stay the C's
-    // `nnz_jacobian` (the omega row has one entry either way).
+    // The pattern with the pin column: total nnz is the C's
+    // `nnz_jacobian` (the omega row has one entry either way) plus the
+    // exact lambda rows' chain columns (NR-24).
     let pattern = JacobianPattern::new(&grid, &params).expect("order-4 pattern");
-    assert_eq!(pattern.nnz(), nnz_jacobian_4th(64, 64));
+    assert_eq!(
+        pattern.nnz(),
+        nnz_jacobian_4th(64, 64) + nnz_regularization_chain_4th(64, 64)
+    );
 
     // The pin: the seed's psi at (2,2) is the constraint value.
     let pin_seed = state.fields[Field::Psi][grid.idx(PIN.0, PIN.1)];

@@ -26,9 +26,9 @@ To look at the star in 3D, open `out/demo/a0/rust/solution.vtr` in ParaView.
       iter  7: |du| 1.059e-7  QnerrAccept
       iter  8: |du| 6.705e-9  QnerrAccept
       iter  9: |du| 2.051e-10  QnerrAccept
-      iter 10: |du| 4.024e-13  ConvergedC
-    converged in 11 Newton iterations, 7.2 s
-    omega = 0.883256645852585
+      iter 10: |du| 3.934e-13  ConvergedC
+    converged in 11 Newton iterations, 4.4 s
+    omega = 0.883256645851848
 
 ## The star
 
@@ -40,7 +40,7 @@ psi is the regularized scalar field. The physical field is phi = rho^l psi, whic
 
 ![log10 of |Rust - C| for each field](figures/a0_l1_rust_vs_c.png)
 
-    omega Rust 0.8832566458525849  C 0.883256645851883  rel diff 7.947e-13
+    omega Rust 0.883256645851848  C 0.883256645851883  rel diff 3.959e-14
     log_alpha_f  max|diff| 1.616e-12  max|field| 2.262e-01
     beta_f       max|diff| 1.778e-13  max|field| 1.369e-02
     log_h_f      max|diff| 1.395e-12  max|field| 2.083e-01

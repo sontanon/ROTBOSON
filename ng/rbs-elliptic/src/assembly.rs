@@ -1825,17 +1825,27 @@ mod tests {
 
     /// The pattern walk must reproduce the C's `nnz_jacobian` counting
     /// formulas exactly (`src/csr.c`), including the asymmetric lambda
-    /// row (`p_cs != p_sc`).
+    /// row (`p_cs != p_sc`), plus the exact lambda rows' chain columns
+    /// (NR-24), on square and non-square grids.
     #[test]
-    fn pattern_counts_match_the_c_formula() {
+    fn pattern_counts_match_the_c_formula_plus_the_chain() {
         // N = 6 is the smallest grid an order-4 axis accepts (8 cells).
-        for n in [6usize, 8, 16, 31, 64] {
-            let grid = uniform_grid(n + 2);
+        let sizes = [
+            (6usize, 6usize),
+            (8, 8),
+            (16, 16),
+            (31, 31),
+            (64, 64),
+            (8, 16),
+            (16, 8),
+        ];
+        for (nr, nz) in sizes {
+            let grid = Grid2d::uniform(nr + 2, nz + 2, 0.25, 0.25, Order::Four).unwrap();
             let pattern = JacobianPattern::new(&grid, &smoke_params()).expect("order-4 pattern");
             assert_eq!(
                 pattern.nnz(),
-                nnz_jacobian_4th(n, n),
-                "nnz mismatch at N={n}"
+                nnz_jacobian_4th(nr, nz) + nnz_regularization_chain_4th(nr, nz),
+                "nnz mismatch at N = ({nr}, {nz})"
             );
         }
     }
