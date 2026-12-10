@@ -117,6 +117,17 @@ pub enum AssemblyError {
     /// The transitional facade supports two ghost layers (order 4) only.
     #[error("transitional facade supports ghost=2 (order 4), got {0}")]
     UnsupportedGhost(usize),
+    /// The fixed-phi anchor is not an interior grid point.
+    #[error("fixed-phi anchor ({i}, {j}) lies outside the interior grid")]
+    FixedPhiOutsideInterior {
+        /// Radial index of the anchor.
+        i: usize,
+        /// Axial index of the anchor.
+        j: usize,
+    },
+    /// The Jacobian's boundary rows support uniform axes only (mapped boundary rows are A5/D11).
+    #[error("jacobian boundary rows support uniform axes only")]
+    NonUniformBoundary,
     /// A flat buffer has the wrong length.
     #[error("{what}: expected {expected} values, got {actual}")]
     Length {
@@ -361,9 +372,30 @@ impl Assembler {
     /// # Errors
     ///
     /// [`AssemblyError::Length`] if `vals` does not have the pattern's
-    /// nnz length or the pattern was built for a different grid, and
-    /// the errors of the derivative sweep otherwise.
+    /// nnz length or the pattern was built for a different grid,
+    /// [`AssemblyError::NonUniformBoundary`] on a non-uniform (mapped)
+    /// grid, whose boundary rows are not yet supported, and the errors
+    /// of the derivative sweep otherwise.
     pub fn jacobian_values_into(
+        &mut self,
+        pattern: &JacobianPattern,
+        fields: &FieldSetV2,
+        params: &ProblemParams,
+        vals: &mut [f64],
+    ) -> Result<(), AssemblyError> {
+        let uniform = |axis: &Axis| matches!(axis.map(), CoreMap::Uniform { .. });
+        if !(uniform(self.grid.rho()) && uniform(self.grid.z())) {
+            return Err(AssemblyError::NonUniformBoundary);
+        }
+        self.jacobian_values_into_inner(pattern, fields, params, vals)
+    }
+
+    /// The Jacobian value fill without the uniform-boundary guard of
+    /// [`Assembler::jacobian_values_into`]: the interior stencil rows
+    /// are correct on mapped grids, so tests can check them there
+    /// while the boundary rows stay guarded in the public API (A5/D11
+    /// lifts the guard when it fixes those rows).
+    fn jacobian_values_into_inner(
         &mut self,
         pattern: &JacobianPattern,
         fields: &FieldSetV2,
@@ -675,6 +707,24 @@ impl Workspace {
     }
 }
 
+/// Copy v1 `fields` into the workspace's v2 layout (identical layouts).
+///
+/// # Errors
+///
+/// [`AssemblyError::Length`] if `fields` was built for a different grid.
+fn copy_into_v2(fields: &FieldSet, into: &mut FieldSetV2) -> Result<(), AssemblyError> {
+    let (source, target) = (fields.as_slice(), into.as_mut_slice());
+    if source.len() != target.len() {
+        return Err(AssemblyError::Length {
+            what: "facade fields",
+            expected: target.len(),
+            actual: source.len(),
+        });
+    }
+    target.copy_from_slice(source);
+    Ok(())
+}
+
 /// Assemble the global residual (the `rhs` port), field-major like the C
 /// `f` array with the omega slot last: length `GNUM * dim + 1`,
 /// `f[w_idx] = 0`.
@@ -695,9 +745,7 @@ pub fn assemble_residual(
     params: &ProblemParams,
     ws: &mut Workspace,
 ) -> Vec<f64> {
-    ws.fields_v2
-        .as_mut_slice()
-        .copy_from_slice(fields.as_slice());
+    facade(copy_into_v2(fields, &mut ws.fields_v2));
     let mut f = vec![0.0; GNUM * grid.dim() + 1];
     facade(ws.assembler.residual_into(&ws.fields_v2, params, &mut f));
     f
@@ -1061,7 +1109,9 @@ impl JacobianPattern {
     /// # Errors
     ///
     /// [`AssemblyError::UnsupportedOrder`] unless the grid is fourth
-    /// order (the C pattern logic is order-4 in NR-21), and the errors
+    /// order (the C pattern logic is order-4 in NR-21),
+    /// [`AssemblyError::FixedPhiOutsideInterior`] if
+    /// `params.fixed_phi` is not an interior grid point, and the errors
     /// of building the stencils otherwise.
     pub fn new(grid: &Grid2dV2, params: &ProblemParams) -> Result<Self, AssemblyError> {
         if grid.order() != Order::Four {
@@ -1069,14 +1119,14 @@ impl JacobianPattern {
         }
         let first = Stencils::for_order(Derivative::First, Order::Four)?;
         let second = Stencils::for_order(Derivative::Second, Order::Four)?;
-        Ok(build_pattern(
+        build_pattern(
             grid.nr_total(),
             grid.nz_total(),
             grid.ghost(),
             &first,
             &second,
             params,
-        ))
+        )
     }
 
     /// Build the pattern for the v1 `grid` and `params` (the omega
@@ -1089,10 +1139,8 @@ impl JacobianPattern {
     ///
     /// # Panics
     ///
-    /// Panics if the fixed-phi anchor lies outside the interior, and
-    /// through the transitional facade on an internal inconsistency
-    /// (see [`facade`]).
-    #[allow(clippy::missing_panics_doc)]
+    /// Panics through the transitional facade if the fixed-phi anchor
+    /// lies outside the interior (see [`facade`]).
     #[must_use]
     pub fn build(grid: &Grid2d, params: &ProblemParams) -> Self {
         let first = facade(
@@ -1101,14 +1149,14 @@ impl JacobianPattern {
         let second = facade(
             Stencils::for_order(Derivative::Second, Order::Four).map_err(AssemblyError::from),
         );
-        build_pattern(
+        facade(build_pattern(
             grid.nr_total(),
             grid.nz_total(),
             grid.ghost(),
             &first,
             &second,
             params,
-        )
+        ))
     }
 
     /// Stored entries (the C `nnz`).
@@ -1128,7 +1176,7 @@ fn build_pattern(
     first: &Stencils,
     second: &Stencils,
     params: &ProblemParams,
-) -> JacobianPattern {
+) -> Result<JacobianPattern, AssemblyError> {
     let dim = nr_total * nz_total;
     let w_idx = GNUM * dim;
     let nrows = w_idx + 1;
@@ -1161,10 +1209,9 @@ fn build_pattern(
     let omega_col = match params.fixed_phi {
         None => w_idx,
         Some((fi, fj)) => {
-            assert!(
-                fi >= ghost && fi < nr_total - ghost && fj >= ghost && fj < nz_total - ghost,
-                "fixed-phi anchor outside the interior grid"
-            );
+            if !(fi >= ghost && fi < nr_total - ghost && fj >= ghost && fj < nz_total - ghost) {
+                return Err(AssemblyError::FixedPhiOutsideInterior { i: fi, j: fj });
+            }
             4 * dim + fi * nz_total + fj
         }
     };
@@ -1184,7 +1231,7 @@ fn build_pattern(
     }
     debug_assert_eq!(row_ptrs[nrows], col_inds.len());
 
-    JacobianPattern {
+    Ok(JacobianPattern {
         nrows,
         ncols: nrows,
         row_ptrs,
@@ -1195,7 +1242,7 @@ fn build_pattern(
         nr_total,
         nz_total,
         ghost,
-    }
+    })
 }
 
 /// The column list of one row, in the C emit order.
@@ -1451,9 +1498,7 @@ pub fn assemble_jacobian_values(
     ws: &mut Workspace,
     vals: &mut [f64],
 ) {
-    ws.fields_v2
-        .as_mut_slice()
-        .copy_from_slice(fields.as_slice());
+    facade(copy_into_v2(fields, &mut ws.fields_v2));
     facade(
         ws.assembler
             .jacobian_values_into(pattern, &ws.fields_v2, params, vals),
