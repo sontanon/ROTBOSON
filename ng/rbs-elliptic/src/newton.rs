@@ -104,7 +104,7 @@
 use crate::assembly::{Assembler, AssemblyError, JacobianPattern, ProblemParams};
 use crate::initial::SolveState;
 use rbs_core::field::FieldSet;
-use rbs_core::mesh::Grid2d;
+use rbs_core::mesh::{Axis, Grid2d, Map};
 use rbs_linalg::{CsrMatrix, LinearSolver, SolveError};
 
 /// Number of grid functions (`GNUM`).
@@ -1642,8 +1642,8 @@ pub enum NewtonError {
 /// # Errors
 ///
 /// [`NewtonError::Assembly`] if the assembly cannot be built for `grid`
-/// (a grid that is not fourth order, or `params.fixed_phi` outside the
-/// interior) or `state` does not match `grid`;
+/// (a grid that is not fourth order, a mapped (non-uniform) grid, or
+/// `params.fixed_phi` outside the interior) or `state` does not match `grid`;
 /// [`NewtonError::Linear`] for the backend's failures (singular
 /// Jacobian, factorization failure).
 pub fn solve<S: LinearSolver>(
@@ -1662,6 +1662,12 @@ pub fn solve<S: LinearSolver>(
             actual: u.len(),
         }
         .into());
+    }
+    // The Jacobian's boundary rows support uniform axes only (#53 S4);
+    // reject mapped grids here so the loop's assembly cannot fail.
+    let uniform = |axis: &Axis| matches!(axis.map(), Map::Uniform { .. });
+    if !(uniform(grid.rho()) && uniform(grid.z())) {
+        return Err(AssemblyError::NonUniformBoundary.into());
     }
     let mut sys = EllipticSystem::new(grid, params, solver)?;
     let outcome = match config.kind {
@@ -2263,5 +2269,77 @@ mod tests {
         let mut f = vec![0.0; 2];
         smooth_rhs(&u, &mut f);
         assert!(f[0].abs() < 1e-9 && f[1].abs() < 1e-9, "residual {f:?}");
+    }
+
+    /// `solve` reports setup errors (a mapped grid, a state of the
+    /// wrong length) before the backend is ever called.
+    #[test]
+    fn solve_reports_setup_errors() {
+        struct Unused;
+
+        impl LinearSolver for Unused {
+            fn factor(&mut self, _a: &CsrMatrix) -> Result<(), SolveError> {
+                unreachable!("setup must fail first")
+            }
+
+            fn solve_into(&mut self, _b: &[f64], _x: &mut [f64]) -> Result<(), SolveError> {
+                unreachable!("setup must fail first")
+            }
+
+            fn name(&self) -> &'static str {
+                "unused"
+            }
+        }
+
+        use rbs_core::mesh::Edge;
+
+        let params = ProblemParams {
+            l: 1,
+            m: 1.0,
+            xi: crate::omega::inverse_omega_calc(0.95, 1.0),
+            q1: 1.0,
+            q2: 1.0,
+            fixed_phi: None,
+        };
+        let mut unused = Unused;
+        // A mapped grid is rejected before assembly. The state is
+        // built on a uniform grid with the same cell counts, so its
+        // flat length matches the mapped grid's and the length check
+        // passes; `solve` rejects the grid before reading any values.
+        let map = Map::Sinh {
+            scale: 1.0,
+            width: 0.5,
+        };
+        let rho = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
+        let z = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
+        let mapped = Grid2d::new(rho, z, Order::Four).unwrap();
+        let uniform_12 = Grid2d::uniform(12, 12, 0.25, 0.25, Order::Four).unwrap();
+        let mut state =
+            crate::initial::initial_guess(&uniform_12, &crate::initial::InitialGuess::l1_smoke());
+        assert!(matches!(
+            solve(
+                &mut unused,
+                &mapped,
+                &mut state,
+                &params,
+                &NewtonConfig::default()
+            ),
+            Err(NewtonError::Assembly(AssemblyError::NonUniformBoundary))
+        ));
+        // A state built for a smaller grid is rejected by length.
+        let grid_8 = Grid2d::uniform(8, 8, 0.25, 0.25, Order::Four).unwrap();
+        let mut state_8 =
+            crate::initial::initial_guess(&grid_8, &crate::initial::InitialGuess::l1_smoke());
+        let grid_10 = Grid2d::uniform(10, 10, 0.25, 0.25, Order::Four).unwrap();
+        assert!(matches!(
+            solve(
+                &mut unused,
+                &grid_10,
+                &mut state_8,
+                &params,
+                &NewtonConfig::default()
+            ),
+            Err(NewtonError::Assembly(AssemblyError::Length { .. }))
+        ));
     }
 }
