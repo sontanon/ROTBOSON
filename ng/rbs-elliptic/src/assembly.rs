@@ -375,7 +375,8 @@ impl Assembler {
     /// nnz length or the pattern was built for a different grid,
     /// [`AssemblyError::NonUniformBoundary`] on a non-uniform (mapped)
     /// grid, whose boundary rows are not yet supported, and the errors
-    /// of the derivative sweep otherwise.
+    /// of the derivative sweep otherwise, and
+    /// [`AssemblyError::Grid`] if the ghost fill fails.
     pub fn jacobian_values_into(
         &mut self,
         pattern: &JacobianPattern,
@@ -420,6 +421,12 @@ impl Assembler {
             });
         }
         self.derivatives.jets_into(fields, &mut self.jets)?;
+        // The decay rows sample psi directly along the boundary rules, which reach
+        // the ghost cells near the symmetry edges: read a ghost-filled copy, so the
+        // v2 contract (input ghosts are never read) holds here too.
+        self.scratch.copy_from_slice(&fields[Field::Psi]);
+        self.grid
+            .fill_ghosts(&mut self.scratch, Field::Psi.parities())?;
 
         let dim = self.grid.dim();
         let nz = self.grid.nz_total();
@@ -517,7 +524,7 @@ impl Assembler {
                     boundary_vals_v2(
                         &pattern.first_stencils,
                         &self.grid,
-                        fields,
+                        &self.scratch,
                         params,
                         gnum,
                         i,
@@ -533,7 +540,7 @@ impl Assembler {
                     boundary_vals_v2(
                         &pattern.first_stencils,
                         &self.grid,
-                        fields,
+                        &self.scratch,
                         params,
                         gnum,
                         i,
@@ -549,7 +556,7 @@ impl Assembler {
                     boundary_vals_v2(
                         &pattern.first_stencils,
                         &self.grid,
-                        fields,
+                        &self.scratch,
                         params,
                         gnum,
                         i,
@@ -1571,11 +1578,12 @@ fn outer_rule(first: &Stencils, k: usize) -> Result<&Stencil1d, AssemblyError> {
 /// first-derivative weights sourced from the pattern's `Stencils`
 /// (interior = centered, `outer(1)` = semi-one-sided, `outer(0)` =
 /// one-sided, all at accuracy 4) instead of hand-written tables.
+/// `psi` is ψ with its ghost cells filled by parity.
 #[allow(clippy::too_many_arguments)]
 fn boundary_vals_v2(
     first: &Stencils,
     grid: &Grid2dV2,
-    fields: &FieldSetV2,
+    psi: &[f64],
     params: &ProblemParams,
     gnum: usize,
     i: usize,
@@ -1595,7 +1603,6 @@ fn boundary_vals_v2(
     let rr = rr2.sqrt();
     let scale = dr * dz / rr2;
 
-    let psi = &fields[Field::Psi];
     let psi_at = |di: i32, dj: i32| psi[grid.idx(ias(di, i), ias(dj, j))];
 
     let w = params.omega();
