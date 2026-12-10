@@ -51,3 +51,29 @@ Specs: `docs/specs/<milestone>-*.md`. A0 and A0.5 are written; A0.9 is specified
 | 2026-11-27 | Linear: new team NR; old projects ROTBOSON and RBS-NG closed. |
 | 2026-11-27 | **A0.5 verdict: GO.** BlockFieldKrylov is the linear solver for A1 and A2, with the bordered block-Jacobi preconditioner (the ψ block factored together with the frequency slot). Plain block Jacobi fails at every converged state because the ψ block is singular there. See `docs/notes/bordered-omega-system.md`. |
 | 2026-11-28 | **Core v2 before A1.** Working through the tutoring exercises, the owner found that `rbs-core` and the Newton layer carry C habits: free functions with a `u32` order, panicking constructors, `usize` field indices, stencil weights duplicated between F and J, hidden factor state, an index-based history. They will be rewritten as idiomatic Rust, bottom up, with the C parity tests green throughout (milestone A0.9, NR-19 to NR-23). The mapped-grid and stencil-order abstraction moves there from A1. `rbs-driver` is unchanged. The owner designs and reviews; subagents implement. |
+| 2026-12-09 | **Closure policy (D5): full order at the outer edge.** Closures keep accuracy q = p at every order. In the NR-20 closure study (PR #48) the global solution error was identical for q = p and q = p − 2, so there was no reason to drop order. `Derivatives::with_closure_accuracy` stays as a knob, to revisit in A5. |
+| 2026-12-09 | **Compactified map is R = Lx/(1 − x²).** The map must be odd and smooth across the symmetry edge. The mirrored Lx/(1 − x) has a jump in R″ at the axis, which capped convergence at order 2 for u_ρ and order 1 for u_ρρ (found in NR-20 PR #48, fixed in #47). |
+| 2026-12-09 | **Sequencing: ship sooner.** NR-22 (Newton redesign) moves to after A1 and before A2. It does not block A1, it matters most for continuation, and it gets a full design pass as a showcase of idiomatic Rust. Order of work: NR-21 → NR-23 → NR-24 → A1 → NR-22 → A2. A domain-size study (outer-boundary truncation against resolution) runs in parallel with the C solver, to decide whether compactification should come before order 6/8 in A5. Tutoring becomes just-in-time: PR review guides serve as lessons, and each remaining module runs right before the milestone that needs it. |
+
+## Owner feedback ledger
+
+Feedback from the tutoring sessions and PR reviews, and where each item landed. Add a row when new feedback comes in; update "Where" when an item lands.
+
+| Feedback | Where |
+|---|---|
+| Panicking constructors → `Result`, "parse, don't validate" | Core v2 D1, `mesh.rs` (#47) |
+| `usize` field indices → `Field` enum with `Index<Field>` | Core v2 D9, `field.rs` (#47) |
+| Free `diff*` functions with a `u32` order → a derivative operator built once; runtime `Order` enum | Core v2 D3, D10, `derivative.rs` (#48), `stencil.rs` (#46) |
+| Stencil weights duplicated between F and J → one source | Core v2 D4 (#46, #48); J side in NR-21 |
+| Per-access modulo is ~15× slower than ghost padding + `windows` (module 1 benchmark) | The z sweep in `derivative.rs` (#48) |
+| `debug_assert!` on every "never taken" fallback that avoids `unwrap` | `field.rs` (#47); a standing review rule |
+| Discussion over paperwork in tutoring | How tutoring runs |
+| `FieldSet` does not hold its grid; equal-`dim` grids pass the length check | Core v2 D9 note: store the shape, later maybe `Arc<Grid2d>` |
+| Hidden −F sign, `History` memory (~650 MB at N = 400), 300-line `nleq_err` | NR-22 |
+| `assemble_residual` allocates per call and hard-codes order 4 | NR-21 |
+| λ rows of J are not the exact derivative of F | NR-24 |
+| Rayon over rows and blocks; measure first | A3 |
+| Outer-boundary truncation (Robin at r ≈ 16) may dominate the error, not the stencil order | Domain-size study (2026-12-09) |
+| Compactification gives exact boundary conditions: possibly the biggest win | A5; the order inside A5 is decided by the domain-size study |
+| (r, θ) grid and whether a periodic axis is needed | A5 ρz-vs-rθ spike spec |
+| Antisymmetric centred form w_k (f[i+k] − f[i−k]): exact on constants, half the multiplies | Open: small option for NR-21 or later |
