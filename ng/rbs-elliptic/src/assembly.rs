@@ -1547,4 +1547,13 @@ mod tests {
         );
         let _ = &mut f0;
     }
+
+    /// The generated SymPy-structural nonzero pattern of the physical-jet
+    /// Jacobian equals the hand-extracted `JAC_NZ` table above.
+    #[test]
+    fn jacobian_structure_matches_jac_nz() {
+        use crate::generated::kernels::JACOBIAN_STRUCTURE;
+
+        assert_eq!(JACOBIAN_STRUCTURE, JAC_NZ);
+    }
 }

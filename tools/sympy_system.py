@@ -494,3 +494,86 @@ def build_c():
     s, R, f, J = build()
     Jc = [[to_c(J[i][j], s) for j in range(31)] for i in range(6)]
     return s, R, f, Jc
+
+
+def physical_jacobian() -> list[list[sp.Expr]]:
+    """Return the 6x31 Jacobian of the residual brackets w.r.t. the physical jet.
+
+    Columns are ``[u_k, Dr_k, Dz_k, Drr_k, Dzz_k]`` for ``k = 1..6`` (the
+    physical derivatives ``∂_r u_k`` etc.), then ``w``.  Unlike
+    :func:`jacobian`, there is no ``dr2*dzodr`` row factor: each entry is
+    ``∂R_i/∂(physical jet)`` for the bracket ``R_i``, with no rescale and
+    no ``dw/dxi`` factor.  The ``lambda`` row keeps the analytic
+    order-``p`` auxiliary chain (through ``Dr_u6_aux`` / ``Dr_u7_aux``),
+    now expressed in the physical derivatives.  Expressions are rewritten
+    into the C/global namespace as in :func:`to_c`, but without the step
+    fold (no ``r -> ri*dr``, no ``dr2``/``dzodr`` conversion).
+    """
+    s = build_symbols()
+    R = residuals(s)
+
+    d_rho = {k: sp.symbols(f"Dr{k}", real=True) for k in range(1, 7)}
+    d_z = {k: sp.symbols(f"Dz{k}", real=True) for k in range(1, 7)}
+    d_rho_rho = {k: sp.symbols(f"Drr{k}", real=True) for k in range(1, 7)}
+    d_zz = {k: sp.symbols(f"Dzz{k}", real=True) for k in range(1, 7)}
+
+    # Substitute the step-scaled subtypes on the actual symbol objects.
+    # The steps cancel (the residuals divide by dr/dz/dr2/dz2, and the
+    # auxiliary chain divides by dr/dr2), including inside R5's embedded
+    # Dr_u6_aux / Dr_u7_aux expressions.
+    step_subs: dict[sp.Basic | complex, sp.Expr | complex] = {}
+    for k in range(1, 7):
+        step_subs[s[f"dRu{k}"]] = _as_expr(s["dr"] * d_rho[k])
+        step_subs[s[f"dZu{k}"]] = _as_expr(s["dz"] * d_z[k])
+        step_subs[s[f"dRRu{k}"]] = _as_expr(s["dr2"] * d_rho_rho[k])
+        step_subs[s[f"dZZu{k}"]] = _as_expr(s["dz2"] * d_zz[k])
+    R_physical = [_as_expr(r.subs(step_subs)) for r in R]
+
+    columns: list[sp.Expr] = []
+    for k in range(1, 7):
+        columns += [s[f"u{k}"], d_rho[k], d_z[k], d_rho_rho[k], d_zz[k]]
+    columns += [s["w"]]
+    J_physical = [[_as_expr(sp.diff(row, col)) for col in columns] for row in R_physical]
+
+    forbidden = {"dr", "dz", "dr2", "dz2", "dzodr", "drodz", "ri"}
+    forbidden.update(f"{var}{k}" for var in ("dRu", "dZu", "dRRu", "dZZu") for k in range(1, 7))
+    leftovers = {
+        sym.name
+        for row in J_physical
+        for entry in row
+        for sym in entry.free_symbols
+        if isinstance(sym, sp.Symbol) and sym.name in forbidden
+    }
+    assert not leftovers, f"physical Jacobian still has step/subtype symbols: {leftovers}"
+
+    converted = c_namespace_symbols()
+
+    def to_physical_namespace(expr: sp.Expr) -> sp.Expr:
+        """Mirror ``to_c``'s namespace substitutions, without the step fold."""
+        e = expr.subs(
+            {
+                sp.exp(2 * s["u1"]): converted["alpha2"],
+                sp.exp(2 * s["u3"]): converted["h2"],
+                sp.exp(2 * s["u4"]): converted["a2"],
+                s["u5"]: converted["psi"],
+                s["u6"]: converted["lambda"],
+            }
+        )
+        # beta only ever enters via wplOmega = w + l*beta.
+        e = sp.expand(e.subs(s["u2"], (converted["wplOmega"] - s["w"]) / s["l"]))
+        # Scalar-field products: squares before linear forms.
+        e = e.subs(
+            {
+                s["rl"] ** 2 * converted["psi"] ** 2: converted["phi2"],
+                s["rlm1"] ** 2 * converted["psi"] ** 2: converted["phi2or2"],
+            }
+        )
+        e = e.subs(
+            {
+                s["rl"] * converted["psi"]: converted["phi"],
+                s["rlm1"] * converted["psi"]: converted["phior"],
+            }
+        )
+        return _as_expr(sp.expand(e))
+
+    return [[to_physical_namespace(entry) for entry in row] for row in J_physical]
