@@ -744,6 +744,10 @@ mod tests {
         assert_eq!((built.nr_total(), built.nz_total()), (68, 12));
         let error = Grid2d::uniform(66, 7, 0.25, 0.5, Order::Four).unwrap_err();
         assert!(matches!(error, GridError::TooFewCells { n_cells: 7, .. }));
+        assert!(matches!(
+            Grid2d::uniform(66, 66, 0.0, 0.25, Order::Four),
+            Err(GridError::InvalidStep(_))
+        ));
     }
 
     #[test]

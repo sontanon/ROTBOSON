@@ -1552,8 +1552,9 @@ impl<'a, S: LinearSolver> EllipticSystem<'a, S> {
     /// every buffer for one grid, so the failures the [`Assembler`]
     /// reports (length and shape mismatches) cannot happen here. The
     /// `debug_assert!` states that invariant (release builds keep debug
-    /// assertions on). The fallback keeps a broken invariant from
-    /// turning into a silent wrong answer when they are off.
+    /// assertions on — the `ng` workspace profile, `ng/Cargo.toml`).
+    /// The fallback keeps a broken invariant from turning into a
+    /// silent wrong answer when they are off.
     fn record(&mut self, result: Result<(), AssemblyError>) -> bool {
         debug_assert!(
             result.is_ok(),
@@ -1619,8 +1620,8 @@ impl<S: LinearSolver> NewtonSystem for EllipticSystem<'_, S> {
 #[derive(Debug, thiserror::Error)]
 pub enum NewtonError {
     /// The assembly could not be set up for this grid and state (for
-    /// example a grid that is not fourth order, or a state built for a
-    /// different grid).
+    /// example a grid that is not fourth order, or a state whose length
+    /// does not match `grid`).
     #[error(transparent)]
     Assembly(#[from] AssemblyError),
     /// The linear backend failed (singular Jacobian, factorization
@@ -1998,11 +1999,10 @@ mod tests {
         let n = norm2_interior_all_variables(&grid, &flat);
         assert!((n - (1.0_f64 / 5.0).sqrt()).abs() < 1e-14);
         // A ghost-only bump is invisible.
-        let (nr, g) = (grid.nr_total(), grid.ghost());
+        let g = grid.ghost();
         flat[4 * dim + grid.idx(g - 1, g - 1)] = 1.0e3;
         let n2 = norm2_interior_all_variables(&grid, &flat);
         assert!((n2 - (1.0_f64 / 5.0).sqrt()).abs() < 1e-14);
-        let _ = nr;
     }
 
     /// The seed-spec damping pattern on a synthetic: from lambda0 =
