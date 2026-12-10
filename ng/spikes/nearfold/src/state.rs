@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rbs_core::field::{Field, FieldSet};
 use rbs_core::mesh::Grid2d;
 use rbs_core::stencil::Order;
-use rbs_elliptic::assembly::{Assembler, ProblemParams};
+use rbs_elliptic::assembly::{Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::SolveState;
 use rbs_elliptic::omega::inverse_omega_calc;
 
@@ -184,6 +184,7 @@ pub fn load(dir: &Path, row: &ManifestRow) -> Result<NearFoldState, LoadError> {
         q2: 1.0,
         fixed_phi: Some((int("pin_r")?, int("pin_z")?)),
     };
+    JacobianPattern::new(&grid, &params).map_err(|e| bad(&format!("invalid pin: {e}")))?;
 
     if values.len() != Field::COUNT {
         return Err(bad(&format!(

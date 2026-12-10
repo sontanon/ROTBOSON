@@ -44,8 +44,8 @@ fn krylov(preconditioner: Preconditioner, tolerance: f64) -> BlockFieldKrylov {
 
 /// The Jacobian at a loaded state.
 ///
-/// `state::load` already assembled the residual on this grid and state,
-/// so the assembly cannot fail here; a panic is a bug in the spike.
+/// `state::load` already built the residual and the Jacobian pattern on this grid,
+/// so the assembly cannot fail here.
 fn jacobian(s: &NearFoldState, params: &ProblemParams) -> CsrMatrix {
     Assembler::new(&s.grid)
         .and_then(|mut assembler| assembler.jacobian(&s.state.fields, params))

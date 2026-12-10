@@ -10,7 +10,7 @@
 //! order), and the `scale_u*` factors (default 1.0) apply afterwards.
 
 use rbs_core::field::{Field, FieldSet};
-use rbs_core::mesh::Grid2d;
+use rbs_core::mesh::{Grid2d, Map};
 
 /// Ansatz + scaling parameters of the from-scratch initial guess.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,13 +93,22 @@ impl SolveState {
 /// Build the from-scratch initial state (`initial_guess` of
 /// `src/initial.c`, `readInitialData == 0` path).
 ///
+/// The ansatz assumes a uniform grid with the C solver's edges
+/// (`Grid2d::uniform`).
+///
 /// # Panics
 ///
 /// Panics if the grid is smaller than the ansatz needs (the C indexing
-/// would underflow first).
+/// would underflow first). In debug builds it also panics on a mapped
+/// (non-uniform) grid, which the ansatz does not support.
 #[allow(clippy::missing_panics_doc)]
 #[must_use]
 pub fn initial_guess(grid: &Grid2d, ansatz: &InitialGuess) -> SolveState {
+    debug_assert!(
+        matches!(grid.rho().map(), Map::Uniform { .. })
+            && matches!(grid.z().map(), Map::Uniform { .. }),
+        "initial_guess needs uniform axes"
+    );
     let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
     let mut fields = FieldSet::zeros(grid);
 
