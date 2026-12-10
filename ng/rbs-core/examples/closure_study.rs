@@ -12,7 +12,7 @@
 //! ```
 //!
 //! `u` is even, with power-law fall-off. The operator is built column by
-//! column from the core v2 derivatives applied to unit vectors, with a
+//! column from the `rbs_core::derivative` operators applied to unit vectors, with a
 //! Dirichlet row `u = exact` at the last cell, and solved by dense
 //! Gaussian elimination.
 //!

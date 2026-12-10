@@ -1,4 +1,4 @@
-//! The core v2 grid: two mapped axes, their metric factors, and ghost
+//! The grid: two mapped axes, their metric factors, and ghost
 //! filling by parity.
 //!
 //! # A cell-centred axis
@@ -63,7 +63,7 @@
 //! ```
 //!
 //! Fill them ([`Grid2d::fill_ghosts`]) and the ordinary centred stencil
-//! works right up to the symmetry edge. v1 (and the C) instead substitute
+//! works right up to the symmetry edge. The C instead substitutes
 //! the mirror values into the weights by hand, which takes one hand-written
 //! row per order, derivative, parity and axis. Filling takes one loop, for
 //! every order.
@@ -268,14 +268,13 @@ impl Map {
 /// is the outer boundary cell. There are no ghosts past the outer edge.
 ///
 /// To reproduce a C run with `NrInterior` interior points, use
-/// `n_cells = NrInterior + g`. For example the A0 run, v1
-/// `grid::Grid2d::new(68, 68, 2, 0.25, 0.25)`, is `n_cells = 66` with
-/// `g = 2` on each axis.
+/// `n_cells = NrInterior + g`. For example the A0 run (`NrInterior = 64`,
+/// `NrTotal = 68` in the C) is `n_cells = 66` with `g = 2` on each axis.
 ///
 /// # Ghost width
 ///
 /// `g` is the half-width of the centred stencil at the grid's order,
-/// `order.accuracy().half_width()`: 2 at order 4, as in v1. Some stencils
+/// `order.accuracy().half_width()`: 2 at order 4, as in the C. Some stencils
 /// are wider, such as the `order + 2` regularization terms. They are not a
 /// reason to add ghosts: the derivative code reads the mirror values it
 /// needs by parity instead.
@@ -356,8 +355,8 @@ impl Axis {
         let mut curvature = Vec::with_capacity(n_total);
         let mut cell_width = Vec::with_capacity(n_total);
         for i in 0..n_total {
-            // Exactly v1's `dr * (i + 0.5 - ghost)`, so a uniform axis
-            // reproduces v1's coordinates bit for bit.
+            // Exactly the C's `dr * (i + 0.5 - ghost)`, so a uniform axis
+            // reproduces the C coordinates bit for bit.
             let x = step * (i as f64 + 0.5 - ghost as f64);
             let MapValues {
                 value,
@@ -486,8 +485,7 @@ impl Axis {
 /// that receives a `Grid2d` never has to check it again.
 ///
 /// Grid functions are stored flat, ρ-major with z contiguous:
-/// `idx(i, j) = i · nz_total + j`, exactly v1's `grid::Grid2d::idx` and
-/// the C `IDX` macro. One z-row (fixed `i`) is one contiguous slice.
+/// `idx(i, j) = i · nz_total + j`, exactly the C `IDX` macro. One z-row (fixed `i`) is one contiguous slice.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grid2d {
     rho: Axis,
@@ -663,7 +661,6 @@ impl Grid2d {
 mod tests {
     use super::*;
     use crate::field::Parity;
-    use crate::grid;
 
     fn uniform(n_cells: usize, step: f64) -> Axis {
         Axis::new(
@@ -705,32 +702,34 @@ mod tests {
         );
     }
 
+    /// A uniform order-4 grid with `N` interior points has the C's sizing
+    /// (`NrTotal = N + 4`, ghost 2), the C `IDX` map and the C
+    /// coordinates `dr * (i + 0.5 - ghost)`, bit for bit.
     #[test]
-    fn uniform_grid_reproduces_v1() {
+    fn uniform_grid_follows_the_c_conventions() {
         let (dr, dz) = (0.125, 0.1);
-        for n in [8, 64] {
-            let v1 = grid::Grid2d::new(n + 4, n + 4, 2, dr, dz);
-            let v2 = grid(n + 2, n + 2, dr, dz);
-            assert_eq!(v2.ghost(), v1.ghost());
-            assert_eq!(v2.nr_total(), v1.nr_total());
-            assert_eq!(v2.nz_total(), v1.nz_total());
-            assert_eq!(v2.dim(), v1.dim());
-            for i in 0..v1.nr_total() {
-                for j in 0..v1.nz_total() {
-                    assert_eq!(v2.idx(i, j), v1.idx(i, j));
+        for n in [6, 64] {
+            let grid = grid(n + 2, n + 2, dr, dz);
+            let (nr_total, nz_total) = (n + 4, n + 4);
+            assert_eq!(grid.ghost(), 2);
+            assert_eq!((grid.nr_total(), grid.nz_total()), (nr_total, nz_total));
+            assert_eq!(grid.dim(), nr_total * nz_total);
+            for i in 0..nr_total {
+                for j in 0..nz_total {
+                    assert_eq!(grid.idx(i, j), i * nz_total + j);
                 }
             }
-            for i in 0..v1.nr_total() {
+            for i in 0..nr_total {
                 assert_same(
-                    v2.rho().coordinate()[i],
-                    v1.r(i),
+                    grid.rho().coordinate()[i],
+                    dr * (i as f64 + 0.5 - 2.0),
                     &format!("rho, n = {n}, i = {i}"),
                 );
             }
-            for j in 0..v1.nz_total() {
+            for j in 0..nz_total {
                 assert_same(
-                    v2.z().coordinate()[j],
-                    v1.z(j),
+                    grid.z().coordinate()[j],
+                    dz * (j as f64 + 0.5 - 2.0),
                     &format!("z, n = {n}, j = {j}"),
                 );
             }

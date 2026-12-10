@@ -1,4 +1,4 @@
-//! Derivatives of grid functions on the core v2 grid, and the jets that
+//! Derivatives of grid functions on the grid, and the jets that
 //! the residual kernels read.
 //!
 //! # The computational jet and the physical jet
@@ -54,11 +54,11 @@
 //!   regularization stencils (half-width `g + 1`) use the same rule at the
 //!   same ghost width, so the index layout never depends on them.
 //!
-//! v1 and the C instead *fold* the mirror values into the weights by hand:
+//! The C instead *folds* the mirror values into the weights by hand:
 //! one hand-written row per order, derivative, parity and axis, and three
 //! extra folded rows for the order-6 regularization stencil. The mirror
 //! rule is the same linear combination, summed in a different order, for
-//! every order at once. The tests check it against v1 to roundoff.
+//! every order at once.
 //!
 //! # The outer edge
 //!
@@ -73,8 +73,7 @@
 //! keeps the z parity; along z it flips the z parity. Second derivatives
 //! and the value keep both. The real cells are computed first, then the
 //! output's ghost cells are filled by the *output's* parity with
-//! [`Grid2d::fill_ghosts`], as v1's `diff.rs` does at the end of each
-//! function.
+//! [`Grid2d::fill_ghosts`], as the C derivative functions do at the end.
 //!
 //! # Scratch memory
 //!
@@ -870,8 +869,6 @@ fn output_parities(input: Parities, derivative: Option<(Direction, Derivative)>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff;
-    use crate::grid;
     use crate::mesh::{Edge, Map};
     use crate::stencil::Order;
 
@@ -983,70 +980,6 @@ mod tests {
 
     fn split(component: JetComponent) -> (Direction, Derivative) {
         component.derivative().unwrap()
-    }
-
-    // ----- 1 and 2: agreement with v1 ------------------------------------
-
-    const N_V1: usize = 16;
-    const DR: f64 = 0.25;
-    const DZ: f64 = 0.2;
-
-    /// The signature of v1's `diff1r`, `diff1z`, `diff2r` and `diff2z`.
-    type V1Operator = fn(&grid::Grid2d, &mut [f64], &[f64], diff::Parity, u32);
-
-    fn v1_setup() -> (grid::Grid2d, Grid2d, Vec<f64>) {
-        let v1 = grid::Grid2d::new(N_V1 + 4, N_V1 + 4, 2, DR, DZ);
-        let v2 = uniform_grid(N_V1 + 2, N_V1 + 2, DR, DZ, Order::Four);
-        let u = sample(&v2, |r, z| separable(gaussian_rho, gaussian_z, r, z), 0);
-        (v1, v2, u)
-    }
-
-    /// The largest `|v2 − v1| / (max|u| / h^d)` over every cell.
-    fn agreement_ratio(v2: &[f64], v1: &[f64], scale: f64) -> f64 {
-        v2.iter()
-            .zip(v1)
-            .map(|(a, b)| (a - b).abs() / scale)
-            .fold(0.0, f64::max)
-    }
-
-    #[test]
-    fn order_four_agrees_with_v1() {
-        let (v1_grid, v2_grid, u) = v1_setup();
-        let operator = Derivatives::new(&v2_grid).unwrap();
-        let fields = FieldSet::from_vec(&v2_grid, u.repeat(Field::COUNT)).unwrap();
-        let mut jets = Jets::new(&v2_grid);
-        operator.jets_into(&fields, &mut jets).unwrap();
-
-        let cases: [(JetComponent, V1Operator); 4] = [
-            (JetComponent::DRho, diff::diff1r),
-            (JetComponent::DZ, diff::diff1z),
-            (JetComponent::DRhoRho, diff::diff2r),
-            (JetComponent::DZZ, diff::diff2z),
-        ];
-        for (component, v1_operator) in cases {
-            let mut v1 = vec![0.0; v1_grid.dim()];
-            v1_operator(&v1_grid, &mut v1, &u, diff::Parity::Even, 4);
-            let (direction, derivative) = split(component);
-            let scale = max_abs(&u) / step_power(&v2_grid, direction, derivative);
-            let ratio = agreement_ratio(jets.get(Field::Psi, component), &v1, scale);
-            println!("v1 agreement, {component:?}: max |v2 − v1| / (max|u|/h^d) = {ratio:.3e}");
-            assert!(ratio <= 1e-13, "{component:?}: ratio {ratio:e} above 1e-13");
-        }
-    }
-
-    #[test]
-    fn order_plus_two_regularization_stencil_agrees_with_v1() {
-        let (v1_grid, v2_grid, u) = v1_setup();
-        let operator = Derivatives::new(&v2_grid).unwrap();
-        let six = Accuracy::new(6).unwrap();
-        let v2 = operator
-            .derivative(Direction::Rho, Derivative::First, six, EVEN, &u)
-            .unwrap();
-        let mut v1 = vec![0.0; v1_grid.dim()];
-        diff::diff1r(&v1_grid, &mut v1, &u, diff::Parity::Even, 6);
-        let ratio = agreement_ratio(&v2, &v1, max_abs(&u) / DR);
-        println!("v1 agreement, order 6 on the order-4 grid: ratio = {ratio:.3e}");
-        assert!(ratio <= 1e-13, "order + 2: ratio {ratio:e} above 1e-13");
     }
 
     // ----- 3: polynomial exactness ----------------------------------------
