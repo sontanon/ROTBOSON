@@ -154,7 +154,7 @@ pub fn load(dir: &Path, row: &ManifestRow) -> Result<NearFoldState, LoadError> {
     };
 
     let (nr_total, nz_total, ghost) = (int("nr_total")?, int("nz_total")?, int("ghost")?);
-    // The exporter writes v1 totals (ghosts included); the v2 grid
+    // The exporter writes the C totals (ghosts included); the grid
     // counts real cells, `n_cells = total - ghost`.
     let n_cells = |total: usize| {
         total

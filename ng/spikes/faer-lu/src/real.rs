@@ -89,7 +89,7 @@ struct RealSystem {
 /// on the fixed `domain`.
 fn build_real_system(n: usize, domain: f64) -> RealSystem {
     let dr = domain / n as f64;
-    // v2 counts real cells: n interior points plus 2 outer boundary cells.
+    // The grid counts real cells: n interior points plus 2 outer boundary cells.
     let grid =
         Grid2d::uniform(n + 2, n + 2, dr, dr, Order::Four).expect("an order-4 grid, n >= 6");
     let params = ProblemParams {

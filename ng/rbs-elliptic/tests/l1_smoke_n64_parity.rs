@@ -130,7 +130,7 @@ fn n64_l1_smoke_matches_the_c_oracle() {
     assert_eq!(fix.nz_total, 68);
     assert_eq!(fix.fields.len(), 6);
 
-    // v2 counts real cells: the fixture totals minus the 2 ghost layers.
+    // The grid counts real cells: the fixture totals minus the 2 ghost layers.
     let grid = Grid2d::uniform(fix.nr_total - 2, fix.nz_total - 2, 0.25, 0.25, Order::Four)
         .expect("valid grid");
     let params = ProblemParams {
