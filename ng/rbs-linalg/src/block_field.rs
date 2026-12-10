@@ -125,6 +125,9 @@ pub enum Preconditioner {
     /// The default: it is the only variant that converges at fixed-φ
     /// states near the fold (the A0.5 verdict,
     /// `docs/notes/bordered-omega-system.md`).
+    /// In fixed-ω mode (no constraint row) the bordered block is
+    /// singular along ψ again, like plain block Jacobi; ψ deflation for
+    /// that case is A1 work (`bordered-omega-system.md` §6).
     #[default]
     BorderedBlockJacobi,
     /// `M` = the block lower triangle of `A` (forward substitution over

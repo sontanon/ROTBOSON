@@ -485,7 +485,8 @@ impl Axis {
 /// that receives a `Grid2d` never has to check it again.
 ///
 /// Grid functions are stored flat, ρ-major with z contiguous:
-/// `idx(i, j) = i · nz_total + j`, exactly the C `IDX` macro. One z-row (fixed `i`) is one contiguous slice.
+/// `idx(i, j) = i · nz_total + j`, exactly the C `IDX` macro.
+/// One z-row (fixed `i`) is one contiguous slice.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grid2d {
     rho: Axis,
@@ -708,6 +709,7 @@ mod tests {
     #[test]
     fn uniform_grid_follows_the_c_conventions() {
         let (dr, dz) = (0.125, 0.1);
+        // [6, 64]: an order-4 axis needs n_cells ≥ 6 since NR-23.
         for n in [6, 64] {
             let grid = grid(n + 2, n + 2, dr, dz);
             let (nr_total, nz_total) = (n + 4, n + 4);

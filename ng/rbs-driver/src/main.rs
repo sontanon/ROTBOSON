@@ -18,7 +18,7 @@ fn main() {
     // The vertical-slice spec: l=1, w=0.95, N=64, dr=dz=0.25, order 4
     // (configs/l1_smoke_ci.toml).
     let n = 64;
-    // The v2 grid counts real cells: the n interior points plus the
+    // The grid counts real cells: the n interior points plus the
     // two outer boundary cells (`n_cells = NrInterior + ghost`).
     let grid = Grid2d::uniform(n + 2, n + 2, 0.25, 0.25, Order::Four).unwrap_or_else(|err| {
         eprintln!("rbs-driver: invalid grid: {err}");

@@ -37,7 +37,7 @@ The constraint row selects the mode:
 
 | Crate | Role |
 |---|---|
-| `rbs-core` | The (ρ, z) grid with coordinate maps and ghost cells, the six fields and their storage, Fornberg stencils of any even order, and physical derivatives (§3). On a uniform order-4 grid it reproduces the C code's index, coordinate and stencil conventions exactly. |
+| `rbs-core` | The (ρ, z) grid with coordinate maps and ghost cells, the six fields and their storage, Fornberg stencils of orders 2 to 8 (on-demand accuracies up to 12), and physical derivatives (§3). On a uniform order-4 grid it reproduces the C code's index, coordinate and stencil conventions exactly. |
 | `rbs-elliptic` | Residual and Jacobian assembly from the generated physical-jet kernels, the initial guess, the ω map, and the Newton drivers. |
 | `rbs-linalg` | The `LinearSolver` trait, the CSR matrix type, and the backends: `BlockFieldKrylov` (production) and `FaerSparseLu` (cross-check). |
 | `rbs-io` | Output: VTR for ParaView, and HDF5 (feature `hdf5`) in the C code's format, readable by `tools/rotboson_io.py`. |
@@ -55,7 +55,7 @@ The design is `docs/design/core-v2.md`. Four modules:
 
 | Module | What | Main types |
 |---|---|---|
-| `stencil` | Finite-difference weights of any even order, built at runtime with Fornberg's algorithm: a centred interior rule plus the closure rules near the outer edge. At order 4 they are the C's weights. | `Order`, `Stencils`, `Stencil1d` |
+| `stencil` | Finite-difference weights of orders 2 to 8 (on-demand accuracies up to 12), built at runtime with Fornberg's algorithm: a centred interior rule plus the closure rules near the outer edge. At order 4 they are the C's weights. | `Order`, `Stencils`, `Stencil1d` |
 | `mesh` | The grid: two axes, each with a coordinate map (`Uniform`, `Compactified`, `Sinh`), a symmetry edge with ghost cells below it and an outer edge, and the metric factors of the map per cell. The flat index is `idx(i, j) = i·nz_total + j`, the C `IDX`. | `Grid2d`, `Axis`, `Map`, `Edge` |
 | `field` | The six unknowns as an enum, with their parities, stored field-major in one buffer that Newton reads as a flat vector. | `Field`, `FieldSet` |
 | `derivative` | Physical first and second derivatives of every field: ghost cells filled by parity, the stencils applied in computational coordinates, and the chain rule of the map. The result is the jet `(u, u_ρ, u_z, u_ρρ, u_zz)` per field and cell. | `Derivatives`, `Jets` |
@@ -134,7 +134,7 @@ None of these exist yet.
 
 - **A1: the `rbs solve` CLI.** It reads a TOML config and writes `solution.h5`, with a versioned initial-data format v1 that a future evolution code will read.
 - **A1: a precision parameter.** fp64 residuals always; fp32 optional for the preconditioner factors.
-- **A1: stencil order as a parameter.** `rbs-core` already supports any even order and mapped axes (§3); the assembly and its boundary rows are still order 4 and uniform.
+- **A1: stencil order as a parameter.** `rbs-core` already supports orders 2 to 8 and mapped axes (§3); the assembly and its boundary rows are still order 4 and uniform.
 - **NR-24: exact λ rows.** The Jacobian's λ rows use the order-p regularization chain while the residual uses order p + 2 (as in the C), so they are not the exact derivative of F. NR-24 makes them exact.
 - **A1: ψ deflation for fixed-ω.** The bordered ψ block is singular again in fixed-ω mode (`docs/notes/bordered-omega-system.md` §6).
 - **A2:** the solver-facing half of `rbs-driver`, which replaces `tools/sweep_driver.py`.
