@@ -1,7 +1,7 @@
 # Domain truncation against resolution: one l=1 star
 
 Date: 2026-12-10
-Commit: 9032cc8
+Commit: 8ca60a3
 
 The C solver solves one l=1 boson star on several grids, with the coordinate frequency
 held fixed at omega = 0.8495.
@@ -84,12 +84,12 @@ Run outputs: `out/studies/domain-truncation-w085/` (not in git).
 
 ## Numbers side by side
 
-- **J (clean observable).** The domain error falls off as L^-3: a fit J_inf + A L^-3 gives A = -2.79 (h = 0.25, L = 16–64) and free-exponent fits from triples give p = 2.7–3.7 in the h = 0.125 and h = 0.25 sweeps. At the production grid (L = 16, h = 0.125) the domain error is 6.5e-4 (omega-equivalent 3.1e-4). The raw L = 16 vs L = 32 difference is 5.6e-4, because the L = 32 reference still carries about 8.5e-5.
-- **J resolution error** at h = 0.125, L = 16: 1.6e-5 raw, 2.4e-5 Richardson (p = 1.62). **J domain / resolution ≈ 26.9.** The domain error equals the resolution error at L ≈ 49; L = 24 gives 2.0e-4.
-- **M.** The L = 16 vs L = 32 difference is 9.8e-4 at h = 0.125 but 1.0e-3 at h = 0.25 (discrepancy 3.4e-5). **Bound: |M domain error| ≲ 1.0e-3 at L = 16** (the larger of the two differences), against an M resolution error of 1.5e-5 raw (2.5e-5 Richardson). So M domain / resolution ≲ 66.49. The cross-term test below separates the h-dependent part of the L = 16 vs 32 difference from its h = 0 value.
-- **Tail at L = 32.** J: about 8.5e-5. M: spread 1.1e-4 over L = 32–64 at h = 0.25.
-- **Boundary-node shift** in the resolution sweep (h·(N + 1.5) moves by h/2 per level): at most 24.5% of the J differences and at most 20.76% of the M differences (worst-case slopes near L = 16). It changes the observed order by ≤ 0.35.
-- **Dilute vs compact (J at L = 16).** The J domain error at L = 16, by the same h = 0.125 L^-3-fit definition as the first bullet, is 6.5e-4 for omega = 0.8495 and 1.7e-4 for omega = 0.7069, a ratio of 3.8x, against about 15x predicted from (star size / L)^3 scaling in the follow-up spec.
+- **J (clean observable).** The domain error falls off as L^-3: a fit J_inf + A L^-3 gives A = -2.34 (h = 0.25, L = 24–64) and free-exponent fits from triples give p = 2.75–2.94 for J in the h = 0.125 and h = 0.25 sweeps. At the production grid (L = 16, h = 0.125) the domain error is 6.3e-4 (omega-equivalent 3.0e-4). The raw L = 16 vs L = 32 difference is 5.6e-4, because the L = 32 reference still carries about 7.1e-5. The L = 16 point lies 19% above the L^-3 law fitted on L ≥ 24 (h = 0.25 sweep); the matter tail still reaches the boundary there (psi_edge/psi_max = 7.752e-04).
+- **J resolution error** at h = 0.125: 6.4e-7 (Richardson at L = 32, order p = 3.93, from the h = 0.25 to 0.125 change at L = 32). **J domain / resolution ≈ 9.8e2.** The domain error equals the resolution error at L ≈ 154 (h = 0.125) and L ≈ 62 (h = 0.25); L = 24 gives 1.7e-4. At L = 16 the h-dependence (1.6e-5) is mostly an L×h cross term (orders 2.86 and 1.62); the interior error at L = 32 is 6.4e-7 (order 3.93).
+- **M.** The L = 16 vs L = 32 difference is 9.8e-4 at h = 0.125 but 1.0e-3 at h = 0.25 (discrepancy 3.4e-5). **Measured: |M domain error| ≈ 1.1e-3 at L = 16** (M(16) minus the M_inf of the h = 0.125 L^-3 fit on L ≥ 24), against an M interior error of 4.6e-7 at h = 0.125, L = 32 (order 3.81). So M domain / resolution ≈ 2.4e3. An L^-3 fit to M at h = 0.25 (L = 24–64) gives A_M = -4.10 (max residual 6.964e-07), and M triples give p = 3.04–3.06. The cross-term test below separates the h-dependent part of the L = 16 vs 32 difference from its h = 0 value.
+- **Tail at L = 32.** J: about 7.1e-5. M: about 1.2e-4 (the L^-3 tail |A_M|/32^3, fit residual 6.964e-07).
+- **Boundary-node shift** in the resolution sweep (h·(N + 1.5) moves by h/2 per level): at most 20.5% of the J differences and at most 20.76% of the M differences (worst-case slopes near L = 16). It changes the observed order by ≤ 0.30.
+- **Dilute vs compact (J at L = 16).** The J domain error at L = 16, by the same h = 0.125 L^-3-fit definition as the first bullet, is 6.3e-4 for omega = 0.8495 and 1.7e-4 for omega = 0.7069, a ratio of about 4x, which matches the ratio of the far-field lapse offsets (r > L/2 fits: 4.3 at L = 32, 3.5 at L = 64). A naive (size/L)^3 scaling would predict about 15x and is ruled out.
 - Did not converge: h0.5_N254.
 
 ## Cross-term test
@@ -99,38 +99,39 @@ Delta_L(h) = M(16) - M(32) (signed), and the same definition for J:
 - h = 0.5: ΔM = -1.122e-03, ΔJ = -8.267e-04.
 - h = 0.25: ΔM = -1.017e-03, ΔJ = -6.029e-04.
 - h = 0.125: ΔM = -9.835e-04, ΔJ = -5.620e-04.
-- Fit Δ_L(h) = Δ_L(0) + c h^4 (least squares over the available h): M: Δ_L(0) = -9.956e-04, c = -2.039e-03 (max residual 1.343e-05); J: Δ_L(0) = -5.737e-04, c = -4.061e-03 (max residual 1.340e-05).
+- M: h^4 model fails (observed order q = 1.65); bracket Δ_L(0) ∈ [-9.686e-04, -9.533e-04] (from X(16, 0.0625) − X32_inf, X32_inf being X(32, 0.125) plus its L = 32 Richardson correction).
+- J: h^4 model fails (observed order q = 2.45); bracket Δ_L(0) ∈ [-5.464e-04, -5.301e-04] (from X(16, 0.0625) − X32_inf, X32_inf being X(32, 0.125) plus its L = 32 Richardson correction).
 
 ## J power law on each domain sweep
 
-Free fit J = J_inf + A L^-p (profile least squares over p) and fixed fit J_inf + A L^-3, per domain sweep:
+Free fit J = J_inf + A L^-p (profile least squares over p) and fixed fit J_inf + A L^-3, per domain sweep (fits use only L ≥ 24):
 
 | sweep | L range | points | free J_inf | free A | free p | L^-3 fit A |
 |---|---|---|---|---|---|---|
-| domain_h0.125 | 16–32 | 3 | 1.3033182727 | -12.04 | 3.56 | -2.66 |
-| domain_h0.25 | 16–64 | 5 | 1.3033256490 | -9.206 | 3.44 | -2.794 |
-| domain_h0.5 | 16–64 | 3 | 1.3032038664 | -11.8 | 3.41 | -3.804 |
+| domain_h0.125 | 24–32 | 2 | | | | -2.22 |
+| domain_h0.25 | 24–64 | 4 | 1.3033345371 | -1.218 | 2.79 | -2.337 |
+| domain_h0.5 | 32–64 | 2 | | | | -2.908 |
 - Excluded from these fits: h0.125_N94 (the row expected to be poor, where the matter tail still reaches the boundary).
 
 ## Diagnostics
 
-M_Komar1 (surface) and M_Komar2 (volume) are reported separately; their split is a free quadrature-error estimate. The far-field offsets are monopole fits over 6 < r < 0.95 L of `sph_log_alpha_f` (C0 + A/r + D/r^3 + E/r^4, with alpha_inf - 1 = expm1(C0)) and `sph_beta_f` (C0 + A/r^3 + B/r^4 + C/r^5):
+M_Komar1 (surface) and M_Komar2 (volume) are reported separately; their split is a free quadrature-error estimate. The far-field offsets are monopole fits over L/2 < r < 0.95 L of `sph_log_alpha_f` (C0 + A/r + D/r^3 + E/r^4, with alpha_inf - 1 = expm1(C0)) and `sph_beta_f` (C0 + A/r^3 + B/r^4 + C/r^5). psi_edge/psi_max is max|sph_psi_f| at the last radius over its global maximum (rows above 1e-5 still have matter at the boundary, so no window there is vacuum); GRV2 is the HDF5 virial-identity residual attribute, a free boundary diagnostic:
 
-| case | L | h | M_Komar1 - M_Komar2 | J_Komar1 - J_Komar2 | alpha_inf - 1 | beta_inf |
-|---|---|---|---|---|---|---|
-| h0.5_N30 | 16 | 0.5 | -8.427e-05 | -3.425e-04 | -2.096e-03 | 2.133e-05 |
-| h0.5_N62 | 32 | 0.5 | -3.933e-05 | -7.534e-05 | -5.788e-04 | -1.075e-06 |
-| h0.25_N62 | 16 | 0.25 | -4.553e-06 | -1.654e-05 | -2.044e-03 | 2.180e-05 |
-| h0.25_N94 | 24 | 0.25 | -2.736e-06 | -6.362e-06 | -1.024e-03 | 1.205e-06 |
-| h0.125_N94 | 12 | 0.125 | -3.574e-07 | -1.844e-06 | -2.112e-03 | 8.887e-05 |
-| h0.5_N126 | 64 | 0.5 | -3.714e-05 | -6.046e-05 | -1.702e-04 | -8.761e-07 |
-| h0.25_N126 | 32 | 0.25 | -2.444e-06 | -4.561e-06 | -6.010e-04 | -1.105e-06 |
-| h0.125_N126 | 16 | 0.125 | -2.667e-07 | -9.183e-07 | -1.997e-03 | 2.208e-05 |
-| h0.25_N190 | 48 | 0.25 | -2.343e-06 | -3.894e-06 | -2.917e-04 | -1.207e-06 |
-| h0.125_N190 | 24 | 0.125 | -1.678e-07 | -3.797e-07 | -1.035e-03 | 1.228e-06 |
-| h0.25_N254 | 64 | 0.25 | -2.327e-06 | -3.782e-06 | -1.825e-04 | -9.167e-07 |
-| h0.125_N254 | 32 | 0.125 | -1.518e-07 | -2.804e-07 | -6.089e-04 | -1.094e-06 |
-| h0.0625_N254 | 16 | 0.0625 | -1.614e-08 | -5.411e-08 | -1.974e-03 | 2.220e-05 |
+| case | L | h | M_Komar1 - M_Komar2 | J_Komar1 - J_Komar2 | alpha_inf - 1 | beta_inf | psi_edge/psi_max | GRV2 |
+|---|---|---|---|---|---|---|---|---|
+| h0.5_N30 | 16 | 0.5 | -8.427e-05 | -3.425e-04 | -1.540e-03 (matter at boundary) | 2.241e-05 (matter at boundary) | 1.219e-03 | -1.440e-03 |
+| h0.5_N62 | 32 | 0.5 | -3.933e-05 | -7.534e-05 | -3.932e-05 | 2.050e-06 | 1.526e-07 | -1.416e-04 |
+| h0.25_N62 | 16 | 0.25 | -4.553e-06 | -1.654e-05 | -1.633e-03 (matter at boundary) | 2.079e-05 (matter at boundary) | 9.016e-04 | -2.080e-03 |
+| h0.25_N94 | 24 | 0.25 | -2.736e-06 | -6.362e-06 | -1.334e-04 | 5.943e-06 | 9.867e-06 | -5.524e-04 |
+| h0.125_N94 | 12 | 0.125 | -3.574e-07 | -1.844e-06 | -2.112e-03 (matter at boundary) | 8.887e-05 (matter at boundary) | 7.452e-03 | -5.590e-03 |
+| h0.5_N126 | 64 | 0.5 | -3.714e-05 | -6.046e-05 | -4.944e-06 | 1.344e-07 | 3.872e-15 | -1.715e-05 |
+| h0.25_N126 | 32 | 0.25 | -2.444e-06 | -4.561e-06 | -3.894e-05 | 2.019e-06 | 1.151e-07 | -2.188e-04 |
+| h0.125_N126 | 16 | 0.125 | -2.667e-07 | -9.183e-07 | -1.647e-03 (matter at boundary) | 2.024e-05 (matter at boundary) | 7.752e-04 | -2.378e-03 |
+| h0.25_N190 | 48 | 0.25 | -2.343e-06 | -3.894e-06 | -1.151e-05 | 4.142e-07 | 1.760e-11 | -6.067e-05 |
+| h0.125_N190 | 24 | 0.125 | -1.678e-07 | -3.797e-07 | -1.352e-04 | 5.864e-06 | 8.539e-06 | -6.420e-04 |
+| h0.25_N254 | 64 | 0.25 | -2.327e-06 | -3.782e-06 | -4.916e-06 | 1.334e-07 | 2.949e-15 | -2.478e-05 |
+| h0.125_N254 | 32 | 0.125 | -1.518e-07 | -2.804e-07 | -3.874e-05 | 2.003e-06 | 9.991e-08 | -2.567e-04 |
+| h0.0625_N254 | 16 | 0.0625 | -1.614e-08 | -5.411e-08 | -1.653e-03 (matter at boundary) | 1.998e-05 (matter at boundary) | 7.190e-04 | -2.522e-03 |
 
 No M estimator here is fundamentally less boundary-sensitive, because the surface and volume Komar integrals move together with L, so the improvement lever is the boundary condition itself (the next asymptotic order for ln alpha and ln a/ln h), not the choice of estimator.
 
@@ -147,3 +148,12 @@ First-law residuals ΔM - omega ΔJ for consecutive domain differences (a pure f
 | domain_h0.25 | 48 -> 64 | -2.080e-05 | -1.314e-05 | -9.638e-06 |
 | domain_h0.5 | 16 -> 32 | -1.122e-03 | -8.267e-04 | -4.199e-04 |
 | domain_h0.5 | 32 -> 64 | -1.145e-04 | -7.765e-05 | -4.850e-05 |
+
+Mechanism check at h = 0.25 for consecutive pairs with both L ≥ 32: the observed ΔJ against −Δα·ω·dJ/dω, and the observed ΔM − ωΔJ against M·Δα, with Δα the difference of the far-field lapse offsets above (r > L/2 fits) and M the pair mean:
+
+| L1 -> L2 | ΔJ observed | ΔJ predicted | ΔM - omega ΔJ observed | ΔM - omega ΔJ predicted |
+|---|---|---|---|---|
+| 32 -> 48 | -5.275e-05 | -4.944e-05 | -4.255e-05 | -3.431e-05 |
+| 48 -> 64 | -1.314e-05 | -1.189e-05 | -9.638e-06 | -8.253e-06 |
+
+For L ≥ 32 the lapse offset predicts the increments to 10–25%.

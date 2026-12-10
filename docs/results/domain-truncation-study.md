@@ -1,7 +1,7 @@
 # Domain truncation against resolution: one l=1 star
 
 Date: 2026-12-10
-Commit: 9032cc8
+Commit: 8ca60a3
 
 The C solver solves one l=1 boson star on several grids, with the coordinate frequency
 held fixed at omega = 0.7069.
@@ -92,9 +92,9 @@ Run outputs: `out/studies/domain-truncation/` (not in git).
 
 ## Numbers side by side
 
-- **J (clean observable).** The domain error falls off as L^-3: a fit J_inf + A L^-3 gives A = 0.72 (h = 0.25, L = 16–64) and free-exponent fits from triples give p = 2.7–3.0 in the h = 0.125 and h = 0.25 sweeps. At the production grid (L = 16, h = 0.125) the domain error is 1.7e-4 (omega-equivalent 8.7e-5). The raw L = 16 vs L = 32 difference is 1.6e-4, because the L = 32 reference still carries about 2.2e-5.
-- **J resolution error** at h = 0.125, L = 16: 7.6e-5 raw, 8.1e-5 Richardson (p = 3.96). **J domain / resolution ≈ 2.1.** The domain error equals the resolution error at L ≈ 21; L = 24 gives 5.2e-5.
-- **M.** The L = 16 vs L = 32 difference is 1.7e-5 at h = 0.125 but 4.3e-6 at h = 0.25 (discrepancy 1.3e-5). **Bound: |M domain error| ≲ 1.7e-5 at L = 16** (the larger of the two differences), against an M resolution error of 3.9e-5 raw (4.2e-5 Richardson). So M domain / resolution ≲ 0.43. The cross-term test below separates the h-dependent part of the L = 16 vs 32 difference from its h = 0 value.
+- **J (clean observable).** The domain error falls off as L^-3: a fit J_inf + A L^-3 gives A = 0.72 (h = 0.25, L = 16–64) and free-exponent fits from triples give p = 2.73–3.00 for J in the h = 0.125 and h = 0.25 sweeps. At the production grid (L = 16, h = 0.125) the domain error is 1.7e-4 (omega-equivalent 8.7e-5). The raw L = 16 vs L = 32 difference is 1.6e-4, because the L = 32 reference still carries about 2.2e-5.
+- **J resolution error** at h = 0.125: 8.4e-5 (Richardson at L = 32, order p = 3.90, from the h = 0.25 to 0.125 change at L = 32). **J domain / resolution ≈ 2.1e0.** The domain error equals the resolution error at L ≈ 20 (h = 0.125) and L ≈ 8 (h = 0.25); L = 24 gives 5.2e-5. At L = 16 the h-dependence (7.6e-5, orders 3.90 and 3.96) is consistent with the interior error at L = 32, 8.4e-5 (order 3.90).
+- **M.** The L = 16 vs L = 32 difference is 1.7e-5 at h = 0.125 but 4.3e-6 at h = 0.25 (discrepancy 1.3e-5). **Bound: |M domain error| ≲ 1.7e-5 at L = 16** (the larger of the two differences), against an M interior error of 4.6e-5 at h = 0.125, L = 32 (order 3.79). So M domain / resolution ≲ 3.7e-1. The cross-term test below separates the h-dependent part of the L = 16 vs 32 difference from its h = 0 value.
 - **Tail at L = 32.** J: about 2.2e-5. M: spread 1.6e-6 over L = 32–64 at h = 0.25.
 - **Boundary-node shift** in the resolution sweep (h·(N + 1.5) moves by h/2 per level): at most 1.4% of the J differences and at most 0.14% of the M differences (worst-case slopes near L = 16). It changes the observed order by ≤ 0.02.
 
@@ -105,7 +105,8 @@ Delta_L(h) = M(16) - M(32) (signed), and the same definition for J:
 - h = 0.5: ΔM = -1.429e-04, ΔJ = 5.175e-05.
 - h = 0.25: ΔM = 4.269e-06, ΔJ = 1.548e-04.
 - h = 0.125: ΔM = 1.702e-05, ΔJ = 1.598e-04.
-- Fit Δ_L(h) = Δ_L(0) + c h^4 (least squares over the available h): M: Δ_L(0) = 1.597e-05, c = -2.544e-03 (max residual 1.768e-06); J: Δ_L(0) = 1.609e-04, c = -1.746e-03 (max residual 7.476e-07).
+- M: h^4 model fails (observed order q = 3.53); bracket Δ_L(0) ∈ [1.030e-05, 4.974e-05] (from X(16, 0.0625) − X32_inf, X32_inf being X(32, 0.125) plus its L = 32 Richardson correction).
+- J: h^4 model fails (observed order q = 4.38); bracket Δ_L(0) ∈ [1.512e-04, 2.269e-04] (from X(16, 0.0625) − X32_inf, X32_inf being X(32, 0.125) plus its L = 32 Richardson correction).
 
 ## J power law on each domain sweep
 
@@ -120,32 +121,32 @@ Free fit J = J_inf + A L^-p (profile least squares over p) and fixed fit J_inf +
 
 ## Diagnostics
 
-M_Komar1 (surface) and M_Komar2 (volume) are reported separately; their split is a free quadrature-error estimate. The far-field offsets are monopole fits over 6 < r < 0.95 L of `sph_log_alpha_f` (C0 + A/r + D/r^3 + E/r^4, with alpha_inf - 1 = expm1(C0)) and `sph_beta_f` (C0 + A/r^3 + B/r^4 + C/r^5):
+M_Komar1 (surface) and M_Komar2 (volume) are reported separately; their split is a free quadrature-error estimate. The far-field offsets are monopole fits over L/2 < r < 0.95 L of `sph_log_alpha_f` (C0 + A/r + D/r^3 + E/r^4, with alpha_inf - 1 = expm1(C0)) and `sph_beta_f` (C0 + A/r^3 + B/r^4 + C/r^5). psi_edge/psi_max is max|sph_psi_f| at the last radius over its global maximum (rows above 1e-5 still have matter at the boundary, so no window there is vacuum); GRV2 is the HDF5 virial-identity residual attribute, a free boundary diagnostic:
 
-| case | L | h | M_Komar1 - M_Komar2 | J_Komar1 - J_Komar2 | alpha_inf - 1 | beta_inf |
-|---|---|---|---|---|---|---|
-| h0.5_N30 | 16 | 0.5 | -4.130e-03 | -7.138e-03 | -3.779e-05 | 2.764e-05 |
-| h0.5_N46 | 24 | 0.5 | -4.030e-03 | -6.865e-03 | -1.139e-05 | 5.261e-06 |
-| h0.5_N62 | 32 | 0.5 | -4.001e-03 | -6.814e-03 | -3.835e-06 | 1.429e-06 |
-| h0.25_N62 | 16 | 0.25 | -6.315e-05 | -2.643e-04 | -3.826e-05 | 2.693e-05 |
-| h0.125_N62 | 8 | 0.125 | -5.567e-06 | -2.397e-05 | -2.117e-04 | 3.651e-04 |
-| h0.5_N94 | 48 | 0.5 | -3.982e-03 | -6.791e-03 | -5.082e-08 | 9.449e-08 |
-| h0.25_N94 | 24 | 0.25 | -6.139e-05 | -2.546e-04 | -1.127e-05 | 5.103e-06 |
-| h0.125_N94 | 12 | 0.125 | -3.714e-06 | -1.764e-05 | -8.004e-05 | 8.040e-05 |
-| h0.5_N126 | 64 | 0.5 | -3.974e-03 | -6.784e-03 | 6.843e-07 | -7.980e-08 |
-| h0.25_N126 | 32 | 0.25 | -6.113e-05 | -2.531e-04 | -3.621e-06 | 1.338e-06 |
-| h0.125_N126 | 16 | 0.125 | -3.436e-06 | -1.636e-05 | -3.800e-05 | 2.641e-05 |
-| h0.25_N158 | 40 | 0.25 | -6.109e-05 | -2.527e-04 | -9.075e-07 | 3.549e-07 |
-| h0.125_N158 | 20 | 0.125 | -3.368e-06 | -1.600e-05 | -1.986e-05 | 1.074e-05 |
-| h0.5_N190 | 96 | 0.5 | -3.966e-03 | -6.778e-03 | 7.846e-07 | -9.604e-08 |
-| h0.25_N190 | 48 | 0.25 | -6.108e-05 | -2.526e-04 | 1.636e-07 | 4.006e-08 |
-| h0.125_N190 | 24 | 0.125 | -3.344e-06 | -1.587e-05 | -1.101e-05 | 4.972e-06 |
-| h0.25_N222 | 56 | 0.25 | -6.107e-05 | -2.525e-04 | 6.436e-07 | -7.527e-08 |
-| h0.125_N222 | 28 | 0.125 | -3.334e-06 | -1.581e-05 | -6.201e-06 | 2.476e-06 |
-| h0.5_N254 | 128 | 0.5 | -3.962e-03 | -6.775e-03 | 6.669e-07 | -7.638e-08 |
-| h0.25_N254 | 64 | 0.25 | -6.107e-05 | -2.525e-04 | 8.374e-07 | -1.154e-07 |
-| h0.125_N254 | 32 | 0.125 | -3.331e-06 | -1.578e-05 | -3.491e-06 | 1.285e-06 |
-| h0.0625_N254 | 16 | 0.0625 | -2.123e-07 | -1.025e-06 | -3.784e-05 | 2.614e-05 |
+| case | L | h | M_Komar1 - M_Komar2 | J_Komar1 - J_Komar2 | alpha_inf - 1 | beta_inf | psi_edge/psi_max | GRV2 |
+|---|---|---|---|---|---|---|---|---|
+| h0.5_N30 | 16 | 0.5 | -4.130e-03 | -7.138e-03 | -4.281e-05 | 2.914e-05 | 1.109e-06 | -6.338e-03 |
+| h0.5_N46 | 24 | 0.5 | -4.030e-03 | -6.865e-03 | -1.829e-05 | 6.214e-06 | 1.695e-09 | -5.724e-03 |
+| h0.5_N62 | 32 | 0.5 | -4.001e-03 | -6.814e-03 | -9.029e-06 | 2.040e-06 | 3.322e-12 | -5.655e-03 |
+| h0.25_N62 | 16 | 0.25 | -6.315e-05 | -2.643e-04 | -4.268e-05 | 2.874e-05 | 7.727e-07 | -2.055e-03 |
+| h0.125_N62 | 8 | 0.125 | -5.567e-06 | -2.397e-05 | -5.821e-04 (matter at boundary) | 3.206e-04 (matter at boundary) | 7.103e-04 | -1.972e-02 |
+| h0.5_N94 | 48 | 0.5 | -3.982e-03 | -6.791e-03 | -3.079e-06 | 4.177e-07 | 1.815e-17 | -5.705e-03 |
+| h0.25_N94 | 24 | 0.25 | -6.139e-05 | -2.546e-04 | -1.846e-05 | 6.222e-06 | 1.195e-09 | -7.045e-04 |
+| h0.125_N94 | 12 | 0.125 | -3.714e-06 | -1.764e-05 | -8.004e-05 (matter at boundary) | 8.040e-05 (matter at boundary) | 1.883e-05 | -5.471e-03 |
+| h0.5_N126 | 64 | 0.5 | -3.974e-03 | -6.784e-03 | -1.384e-06 | 1.344e-07 | 2.076e-22 | -5.775e-03 |
+| h0.25_N126 | 32 | 0.25 | -6.113e-05 | -2.531e-04 | -9.152e-06 | 2.055e-06 | 2.342e-12 | -3.929e-04 |
+| h0.125_N126 | 16 | 0.125 | -3.436e-06 | -1.636e-05 | -4.214e-05 | 2.831e-05 | 6.297e-07 | -2.238e-03 |
+| h0.25_N158 | 40 | 0.25 | -6.109e-05 | -2.527e-04 | -5.118e-06 | 8.629e-07 | 5.228e-15 | -2.860e-04 |
+| h0.125_N158 | 20 | 0.125 | -3.368e-06 | -1.600e-05 | -2.728e-05 | 1.230e-05 | 2.391e-08 | -1.131e-03 |
+| h0.5_N190 | 96 | 0.5 | -3.966e-03 | -6.778e-03 | -4.355e-07 | 2.701e-08 | 1.544e-23 | -5.884e-03 |
+| h0.25_N190 | 48 | 0.25 | -6.108e-05 | -2.526e-04 | -3.132e-06 | 4.230e-07 | 1.266e-17 | -2.404e-04 |
+| h0.125_N190 | 24 | 0.125 | -3.344e-06 | -1.587e-05 | -1.831e-05 | 6.164e-06 | 9.834e-10 | -6.535e-04 |
+| h0.25_N222 | 56 | 0.25 | -6.107e-05 | -2.525e-04 | -2.049e-06 | 2.310e-07 | 3.270e-20 | -2.183e-04 |
+| h0.125_N222 | 28 | 0.125 | -3.334e-06 | -1.581e-05 | -1.270e-05 | 3.416e-06 | 4.276e-11 | -4.142e-04 |
+| h0.5_N254 | 128 | 0.5 | -3.962e-03 | -6.775e-03 | -1.890e-07 | 8.617e-09 | 5.403e-22 | -5.962e-03 |
+| h0.25_N254 | 64 | 0.25 | -6.107e-05 | -2.525e-04 | -1.411e-06 | 1.365e-07 | 3.851e-22 | -2.067e-04 |
+| h0.125_N254 | 32 | 0.125 | -3.331e-06 | -1.578e-05 | -9.111e-06 | 2.042e-06 | 1.937e-12 | -2.811e-04 |
+| h0.0625_N254 | 16 | 0.0625 | -2.123e-07 | -1.025e-06 | -4.185e-05 | 2.809e-05 | 5.676e-07 | -2.381e-03 |
 
 No M estimator here is fundamentally less boundary-sensitive, because the surface and volume Komar integrals move together with L, so the improvement lever is the boundary condition itself (the next asymptotic order for ln alpha and ln a/ln h), not the choice of estimator.
 
@@ -171,3 +172,12 @@ First-law residuals ΔM - omega ΔJ for consecutive domain differences (a pure f
 | domain_h0.5 | 48 -> 64 | -6.873e-05 | -1.870e-05 | -5.551e-05 |
 | domain_h0.5 | 64 -> 96 | -9.602e-05 | -3.102e-05 | -7.409e-05 |
 | domain_h0.5 | 96 -> 128 | -6.610e-05 | -2.282e-05 | -4.997e-05 |
+
+Mechanism check at h = 0.25 for consecutive pairs with both L ≥ 32: the observed ΔJ against −Δα·ω·dJ/dω, and the observed ΔM − ωΔJ against M·Δα, with Δα the difference of the far-field lapse offsets above (r > L/2 fits) and M the pair mean:
+
+| L1 -> L2 | ΔJ observed | ΔJ predicted | ΔM - omega ΔJ observed | ΔM - omega ΔJ predicted |
+|---|---|---|---|---|
+| 32 -> 40 | 1.110e-05 | 5.677e-06 | -6.371e-06 | -5.126e-06 |
+| 40 -> 48 | 4.636e-06 | 2.795e-06 | -3.243e-06 | -2.524e-06 |
+| 48 -> 56 | 2.061e-06 | 1.525e-06 | -2.108e-06 | -1.377e-06 |
+| 56 -> 64 | 8.809e-07 | 8.973e-07 | -1.595e-06 | -8.102e-07 |
