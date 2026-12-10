@@ -22,10 +22,10 @@ use faer::sparse::linalg::lu::{factorize_symbolic_lu, LuSymbolicParams, NumericL
 use faer::sparse::linalg::SupernodalThreshold;
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par};
-use rbs_core::grid::Grid2d;
-use rbs_elliptic::assembly::{
-    assemble_jacobian_values, assemble_residual, JacobianPattern, ProblemParams, Workspace,
-};
+use rbs_core::field::Field;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
+use rbs_elliptic::assembly::{Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::omega::inverse_omega_calc;
 use rbs_linalg::block_field::{BlockFieldKrylov, BlockKrylovConfig};
@@ -82,14 +82,16 @@ struct RealSystem {
     jac: CsrMatrix,
     vals: Vec<f64>,
     b: Vec<f64>,
-    ws: Workspace,
+    assembler: Assembler,
 }
 
 /// Build the smoke-spec system at grid `n` (interior points per axis)
 /// on the fixed `domain`.
 fn build_real_system(n: usize, domain: f64) -> RealSystem {
     let dr = domain / n as f64;
-    let grid = Grid2d::new(n + 4, n + 4, 2, dr, dr);
+    // v2 counts real cells: n interior points plus 2 outer boundary cells.
+    let grid =
+        Grid2d::uniform(n + 2, n + 2, dr, dr, Order::Four).expect("an order-4 grid, n >= 6");
     let params = ProblemParams {
         l: 1,
         m: 1.0,
@@ -99,11 +101,15 @@ fn build_real_system(n: usize, domain: f64) -> RealSystem {
         fixed_phi: None,
     };
     let state = initial_guess(&grid, &InitialGuess::l1_smoke());
-    let pattern = JacobianPattern::build(&grid, &params);
-    let mut ws = Workspace::new(&grid);
-    let b = assemble_residual(&grid, &state.fields, &params, &mut ws);
+    let pattern = JacobianPattern::new(&grid, &params).expect("order-4 pattern");
+    let mut assembler = Assembler::new(&grid).expect("order-4 assembler");
+    let b = assembler
+        .residual(&state.fields, &params)
+        .expect("residual on its own grid");
     let mut vals = vec![0.0; pattern.col_inds.len()];
-    assemble_jacobian_values(&pattern, &grid, &state.fields, &params, &mut ws, &mut vals);
+    assembler
+        .jacobian_values_into(&pattern, &state.fields, &params, &mut vals)
+        .expect("jacobian on its own grid");
     let jac = CsrMatrix {
         nrows: pattern.nrows,
         ncols: pattern.ncols,
@@ -119,7 +125,7 @@ fn build_real_system(n: usize, domain: f64) -> RealSystem {
         jac,
         vals,
         b,
-        ws,
+        assembler,
     }
 }
 
@@ -128,18 +134,22 @@ impl RealSystem {
     /// state (the `csr_gen_jacobian` + `rhs` per-iterate flow).
     fn refresh(&mut self) {
         let RealSystem {
-            grid,
             params,
             state,
             pattern,
             jac,
             vals,
             b,
-            ws,
+            assembler,
+            ..
         } = self;
-        assemble_jacobian_values(pattern, grid, &state.fields, params, ws, vals);
+        assembler
+            .jacobian_values_into(pattern, &state.fields, params, vals)
+            .expect("jacobian on its own grid");
         jac.vals.copy_from_slice(vals);
-        *b = assemble_residual(grid, &state.fields, params, ws);
+        assembler
+            .residual_into(&state.fields, params, b)
+            .expect("residual on its own grid");
     }
 
     /// One damped Newton acceptance (the `nleq_err.c` rule the slice's
@@ -154,7 +164,10 @@ impl RealSystem {
         while lambda >= 1e-5 {
             let mut trial = self.state.clone();
             trial.axpy(lambda, du);
-            let f_trial = assemble_residual(&self.grid, &trial.fields, &self.params, &mut self.ws);
+            let f_trial = self
+                .assembler
+                .residual(&trial.fields, &self.params)
+                .expect("residual on its own grid");
             if rms_residual(&f_trial) <= (1.0 - 0.25 * lambda) * f_norm {
                 self.state = trial;
                 self.refresh();
@@ -659,7 +672,7 @@ fn run_blocknk(
                     let mut worst_abs = 0.0_f64;
                     for (kk, name) in names.iter().enumerate() {
                         let oracle = &fields[kk];
-                        let mine = sys.state.fields.field(kk);
+                        let mine = &sys.state.fields[Field::ALL[kk]];
                         let scale = oracle.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
                         let max_abs = oracle
                             .iter()

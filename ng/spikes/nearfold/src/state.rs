@@ -3,14 +3,15 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use rbs_core::fields::{FieldSet, NUM_FIELDS};
-use rbs_core::grid::Grid2d;
-use rbs_elliptic::assembly::{assemble_residual, ProblemParams, Workspace};
+use rbs_core::field::{Field, FieldSet};
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
+use rbs_elliptic::assembly::{Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::SolveState;
 use rbs_elliptic::omega::inverse_omega_calc;
 
 /// Field names in the solver's field order, as written by the exporter.
-const FIELD_NAMES: [&str; NUM_FIELDS] = [
+const FIELD_NAMES: [&str; Field::COUNT] = [
     "log_alpha_f",
     "beta_f",
     "log_h_f",
@@ -153,7 +154,27 @@ pub fn load(dir: &Path, row: &ManifestRow) -> Result<NearFoldState, LoadError> {
     };
 
     let (nr_total, nz_total, ghost) = (int("nr_total")?, int("nz_total")?, int("ghost")?);
-    let grid = Grid2d::new(nr_total, nz_total, ghost, float("dr")?, float("dz")?);
+    // The exporter writes v1 totals (ghosts included); the v2 grid
+    // counts real cells, `n_cells = total - ghost`.
+    let n_cells = |total: usize| {
+        total
+            .checked_sub(ghost)
+            .ok_or_else(|| bad(&format!("ghost {ghost} exceeds the total {total}")))
+    };
+    let grid = Grid2d::uniform(
+        n_cells(nr_total)?,
+        n_cells(nz_total)?,
+        float("dr")?,
+        float("dz")?,
+        Order::Four,
+    )
+    .map_err(|e| bad(&format!("invalid grid: {e}")))?;
+    if grid.ghost() != ghost {
+        return Err(bad(&format!(
+            "ghost {ghost} does not match the order-4 grid (ghost {})",
+            grid.ghost()
+        )));
+    }
     let (m, omega) = (float("m")?, float("omega")?);
     let params = ProblemParams {
         l: i64::try_from(int("l")?).map_err(|_| bad("bad l"))?,
@@ -163,11 +184,13 @@ pub fn load(dir: &Path, row: &ManifestRow) -> Result<NearFoldState, LoadError> {
         q2: 1.0,
         fixed_phi: Some((int("pin_r")?, int("pin_z")?)),
     };
+    JacobianPattern::new(&grid, &params).map_err(|e| bad(&format!("invalid pin: {e}")))?;
 
-    if values.len() != NUM_FIELDS {
+    if values.len() != Field::COUNT {
         return Err(bad(&format!(
-            "{} fields, expected {NUM_FIELDS}",
-            values.len()
+            "{} fields, expected {}",
+            values.len(),
+            Field::COUNT
         )));
     }
     let mut fields = FieldSet::zeros(&grid);
@@ -175,15 +198,16 @@ pub fn load(dir: &Path, row: &ManifestRow) -> Result<NearFoldState, LoadError> {
         if field.len() != grid.dim() {
             return Err(bad(&format!("field {k} has {} values", field.len())));
         }
-        fields.field_mut(k).copy_from_slice(field);
+        fields[Field::ALL[k]].copy_from_slice(field);
     }
 
     let state = SolveState {
         fields,
         xi: params.xi,
     };
-    let mut ws = Workspace::new(&grid);
-    let f = assemble_residual(&grid, &state.fields, &params, &mut ws);
+    let f = Assembler::new(&grid)
+        .and_then(|mut assembler| assembler.residual(&state.fields, &params))
+        .map_err(|e| bad(&format!("residual assembly failed: {e}")))?;
     // f64::max skips NaN, so a non-finite residual is mapped to NaN first.
     let residual = if f.iter().all(|v| v.is_finite()) {
         f.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()))

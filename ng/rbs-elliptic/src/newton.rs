@@ -71,8 +71,9 @@
 //! `err_code` available through [`NewtonStatus::error_code`]: the
 //! regularity floor (`-1`), the trial budgets (`-11`/`-13`), the
 //! iteration budget (`-3`). Backend failures (singular Jacobian,
-//! factorization failure) propagate through the [`SolveError`]
-//! channel — never a silent wrong answer.
+//! factorization failure) propagate through the drivers' [`SolveError`]
+//! channel, and [`solve`] reports them as [`NewtonError::Linear`] —
+//! never a silent wrong answer.
 //!
 //! # Documented C quirks kept faithfully
 //!
@@ -100,12 +101,10 @@
 //!   trial would be wrong, so this port returns `u[k]`, documented for
 //!   the campaign retry semantics).
 
-use crate::assembly::{
-    assemble_jacobian_values, assemble_residual, JacobianPattern, ProblemParams, Workspace,
-};
+use crate::assembly::{Assembler, AssemblyError, JacobianPattern, ProblemParams};
 use crate::initial::SolveState;
-use rbs_core::fields::FieldSet;
-use rbs_core::grid::Grid2d;
+use rbs_core::field::FieldSet;
+use rbs_core::mesh::{Axis, Grid2d, Map};
 use rbs_linalg::{CsrMatrix, LinearSolver, SolveError};
 
 /// Number of grid functions (`GNUM`).
@@ -1485,21 +1484,40 @@ pub fn classic_newton<S: NewtonSystem>(
 /// already-negated right-hand side — mirroring
 /// `LINEAR_SOLVE_1(du[k], J, f[k])`.
 struct EllipticSystem<'a, S: LinearSolver> {
-    grid: &'a Grid2d,
+    /// The v2 assembler; it owns its copy of the grid.
+    assembler: Assembler,
+    /// The physical parameters; `xi` follows the iterate.
     params: ProblemParams,
+    /// The Jacobian pattern, fixed for the whole solve.
     pattern: JacobianPattern,
+    /// The Jacobian (the pattern plus the current values).
     csr: CsrMatrix,
+    /// The six fields of the current iterate, copied out of `u`.
     fields: FieldSet,
-    ws: Workspace,
+    /// The linear backend.
     solver: &'a mut S,
+    /// The first assembly failure inside the Newton loop, kept for
+    /// [`solve`] to report. Never set in practice: see
+    /// [`EllipticSystem::record`].
+    failure: Option<AssemblyError>,
 }
 
 impl<'a, S: LinearSolver> EllipticSystem<'a, S> {
     /// Build the adapter: the CSR pattern is fixed for the whole solve
     /// (the C's `csr_allocate` once), only the values refresh per
     /// iterate.
-    fn new(grid: &'a Grid2d, params: &ProblemParams, solver: &'a mut S) -> Self {
-        let pattern = JacobianPattern::build(grid, params);
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Assembler::new`] and [`JacobianPattern::new`]
+    /// (for example a grid that is not fourth order).
+    fn new(
+        grid: &Grid2d,
+        params: &ProblemParams,
+        solver: &'a mut S,
+    ) -> Result<Self, AssemblyError> {
+        let assembler = Assembler::new(grid)?;
+        let pattern = JacobianPattern::new(grid, params)?;
         let csr = CsrMatrix {
             nrows: pattern.nrows,
             ncols: pattern.ncols,
@@ -1507,50 +1525,81 @@ impl<'a, S: LinearSolver> EllipticSystem<'a, S> {
             col_inds: pattern.col_inds.clone(),
             vals: vec![0.0; pattern.col_inds.len()],
         };
-        Self {
-            grid,
+        Ok(Self {
+            assembler,
             params: params.clone(),
             pattern,
             csr,
             fields: FieldSet::zeros(grid),
-            ws: Workspace::new(grid),
             solver,
-        }
+            failure: None,
+        })
     }
 
     /// Bridge the C's single `u` vector into the assembly view: copy
     /// the field values and refresh the frequency parameter from the
     /// omega slot.
     fn sync_state(&mut self, u: &[f64]) {
-        let dim = self.grid.dim();
+        let dim = self.assembler.grid().dim();
         self.fields.as_mut_slice().copy_from_slice(&u[..GNUM * dim]);
         self.params.xi = u[GNUM * dim];
+    }
+
+    /// Keep the first assembly failure for [`solve`] to report, and
+    /// return whether `result` succeeded.
+    ///
+    /// [`solve`] builds the assembler, the pattern, the field set and
+    /// every buffer for one grid, so the failures the [`Assembler`]
+    /// reports (length and shape mismatches) cannot happen here. The
+    /// `debug_assert!` states that invariant (release builds keep debug
+    /// assertions on — the `ng` workspace profile, `ng/Cargo.toml`).
+    /// The fallback keeps a broken invariant from turning into a
+    /// silent wrong answer when they are off.
+    fn record(&mut self, result: Result<(), AssemblyError>) -> bool {
+        debug_assert!(
+            result.is_ok(),
+            "assembly failed inside the Newton loop: {result:?}"
+        );
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                if self.failure.is_none() {
+                    self.failure = Some(error);
+                }
+                false
+            }
+        }
     }
 }
 
 impl<S: LinearSolver> NewtonSystem for EllipticSystem<'_, S> {
     fn dim(&self) -> usize {
-        GNUM * self.grid.dim() + 1
+        GNUM * self.assembler.grid().dim() + 1
     }
 
     fn rhs_into(&mut self, u: &[f64], f: &mut [f64]) {
         self.sync_state(u);
-        let grid = self.grid;
-        let out = assemble_residual(grid, &self.fields, &self.params, &mut self.ws);
-        f.copy_from_slice(&out);
+        let result = self.assembler.residual_into(&self.fields, &self.params, f);
+        if !self.record(result) {
+            // Never taken (see `record`): poison the residual so the
+            // drivers' non-finite guards stop instead of iterating on it.
+            f.fill(f64::NAN);
+        }
     }
 
     fn factor_jacobian(&mut self, u: &[f64]) -> Result<(), SolveError> {
         self.sync_state(u);
-        let grid = self.grid;
-        assemble_jacobian_values(
+        let result = self.assembler.jacobian_values_into(
             &self.pattern,
-            grid,
             &self.fields,
             &self.params,
-            &mut self.ws,
             &mut self.csr.vals,
         );
+        if !self.record(result) {
+            // Never taken (see `record`); `solve` reports the
+            // recorded assembly error instead of this one.
+            return Err(SolveError::InvalidMatrix("Jacobian assembly failed"));
+        }
         self.solver.factor(&self.csr)
     }
 
@@ -1559,12 +1608,26 @@ impl<S: LinearSolver> NewtonSystem for EllipticSystem<'_, S> {
     }
 
     fn norm(&self, x: &[f64]) -> f64 {
-        norm2_all_variables(self.grid, x)
+        norm2_all_variables(self.assembler.grid(), x)
     }
 
     fn dot(&self, x: &[f64], y: &[f64]) -> f64 {
-        dot_all_variables(self.grid, x, y)
+        dot_all_variables(self.assembler.grid(), x, y)
     }
+}
+
+/// Why [`solve`] could not run the Newton iteration to a status.
+#[derive(Debug, thiserror::Error)]
+pub enum NewtonError {
+    /// The assembly could not be set up for this grid and state (for
+    /// example a grid that is not fourth order, or a state whose length
+    /// does not match `grid`).
+    #[error(transparent)]
+    Assembly(#[from] AssemblyError),
+    /// The linear backend failed (singular Jacobian, factorization
+    /// failure).
+    #[error(transparent)]
+    Linear(#[from] SolveError),
 }
 
 /// Solve the elliptic system with `solver` as the linear backend,
@@ -1575,39 +1638,55 @@ impl<S: LinearSolver> NewtonSystem for EllipticSystem<'_, S> {
 /// `solverType` switch in `main.c`'s `run_newton`); the default
 /// [`NewtonConfig`] is the seed specs' NLEQ-ERR + QNERR. On failure
 /// statuses the state is the last accepted iterate (the module docs'
-/// retry note); on a [`SolveError`] the state is untouched.
+/// retry note); on an error the state is untouched.
 ///
 /// # Errors
 ///
-/// Propagates the backend's [`rbs_linalg::SolveError`] (singular
+/// [`NewtonError::Assembly`] if the assembly cannot be built for `grid`
+/// (a grid that is not fourth order, a mapped (non-uniform) grid, or
+/// `params.fixed_phi` outside the interior) or `state` does not match `grid`;
+/// [`NewtonError::Linear`] for the backend's failures (singular
 /// Jacobian, factorization failure).
-///
-/// # Panics
-///
-/// Panics on dimension mismatches inside the assembly (a bug, not an
-/// input condition).
-#[allow(clippy::missing_panics_doc)]
 pub fn solve<S: LinearSolver>(
     solver: &mut S,
     grid: &Grid2d,
     state: &mut SolveState,
     params: &ProblemParams,
     config: &NewtonConfig,
-) -> Result<(NewtonStatus, Vec<NewtonLog>), rbs_linalg::SolveError> {
+) -> Result<(NewtonStatus, Vec<NewtonLog>), NewtonError> {
     let mut u = state.to_flat();
-    let mut sys = EllipticSystem::new(grid, params, solver);
-    let (status, log) = match config.kind {
-        NewtonKind::Error => nleq_err(&mut sys, &mut u, config)?,
+    let expected = GNUM * grid.dim() + 1;
+    if u.len() != expected {
+        return Err(AssemblyError::Length {
+            what: "solve state",
+            expected,
+            actual: u.len(),
+        }
+        .into());
+    }
+    // The Jacobian's boundary rows support uniform axes only (#53 S4);
+    // reject mapped grids here so the loop's assembly cannot fail.
+    let uniform = |axis: &Axis| matches!(axis.map(), Map::Uniform { .. });
+    if !(uniform(grid.rho()) && uniform(grid.z())) {
+        return Err(AssemblyError::NonUniformBoundary.into());
+    }
+    let mut sys = EllipticSystem::new(grid, params, solver)?;
+    let outcome = match config.kind {
+        NewtonKind::Error => nleq_err(&mut sys, &mut u, config),
         NewtonKind::Residual => {
             // The C driver's initial residual norm (main.c:184):
             // computed from the initial GUESS with the interior norm —
             // a C quirk reproduced for iteration-path parity; see the
             // module docs for the degenerate-input hazard.
             let norm_f0 = norm2_interior_all_variables(grid, &u);
-            nleq_res(&mut sys, &mut u, norm_f0, config)?
+            nleq_res(&mut sys, &mut u, norm_f0, config)
         }
-        NewtonKind::Classic => classic_newton(&mut sys, &mut u, config)?,
+        NewtonKind::Classic => classic_newton(&mut sys, &mut u, config),
     };
+    if let Some(error) = sys.failure.take() {
+        return Err(error.into());
+    }
+    let (status, log) = outcome?;
     // Write the final iterate back into the split state.
     let dim = grid.dim();
     state
@@ -1621,6 +1700,7 @@ pub fn solve<S: LinearSolver>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbs_core::stencil::Order;
 
     // -------------------------------------------------------------------
     // A tiny dense Newton system: residual/Jacobian function pointers
@@ -1859,7 +1939,7 @@ mod tests {
     /// `norm2_all_variables`.
     #[test]
     fn norm_excludes_log_alpha_and_omega() {
-        let grid = Grid2d::new(6, 6, 2, 0.25, 0.25);
+        let grid = Grid2d::uniform(8, 8, 0.25, 0.25, Order::Four).expect("valid grid");
         let dim = grid.dim();
         let mut flat = vec![0.0; GNUM * dim + 1];
         // Field 0 (log alpha) would contribute 1 per point if included.
@@ -1880,7 +1960,7 @@ mod tests {
     /// 1..=5, and `dot(x, x) == norm2(x)^2` on the same slice.
     #[test]
     fn dot_matches_the_c_scaling_and_the_norm() {
-        let grid = Grid2d::new(6, 6, 2, 0.25, 0.25);
+        let grid = Grid2d::uniform(8, 8, 0.25, 0.25, Order::Four).expect("valid grid");
         let dim = grid.dim();
         let mut x = vec![0.0; GNUM * dim + 1];
         let mut y = vec![0.0; GNUM * dim + 1];
@@ -1908,7 +1988,7 @@ mod tests {
     /// the five monitored fields.
     #[test]
     fn interior_norm_excludes_ghosts_and_averages_fields() {
-        let grid = Grid2d::new(8, 8, 2, 0.25, 0.25);
+        let grid = Grid2d::uniform(8, 8, 0.25, 0.25, Order::Four).expect("valid grid");
         let dim = grid.dim();
         let mut flat = vec![0.0; GNUM * dim + 1];
         // psi = 1 everywhere (ghosts included): the interior norm only
@@ -1919,11 +1999,10 @@ mod tests {
         let n = norm2_interior_all_variables(&grid, &flat);
         assert!((n - (1.0_f64 / 5.0).sqrt()).abs() < 1e-14);
         // A ghost-only bump is invisible.
-        let (nr, g) = (grid.nr_total(), grid.ghost());
+        let g = grid.ghost();
         flat[4 * dim + grid.idx(g - 1, g - 1)] = 1.0e3;
         let n2 = norm2_interior_all_variables(&grid, &flat);
         assert!((n2 - (1.0_f64 / 5.0).sqrt()).abs() < 1e-14);
-        let _ = nr;
     }
 
     /// The seed-spec damping pattern on a synthetic: from lambda0 =
@@ -2190,5 +2269,77 @@ mod tests {
         let mut f = vec![0.0; 2];
         smooth_rhs(&u, &mut f);
         assert!(f[0].abs() < 1e-9 && f[1].abs() < 1e-9, "residual {f:?}");
+    }
+
+    /// `solve` reports setup errors (a mapped grid, a state of the
+    /// wrong length) before the backend is ever called.
+    #[test]
+    fn solve_reports_setup_errors() {
+        struct Unused;
+
+        impl LinearSolver for Unused {
+            fn factor(&mut self, _a: &CsrMatrix) -> Result<(), SolveError> {
+                unreachable!("setup must fail first")
+            }
+
+            fn solve_into(&mut self, _b: &[f64], _x: &mut [f64]) -> Result<(), SolveError> {
+                unreachable!("setup must fail first")
+            }
+
+            fn name(&self) -> &'static str {
+                "unused"
+            }
+        }
+
+        use rbs_core::mesh::Edge;
+
+        let params = ProblemParams {
+            l: 1,
+            m: 1.0,
+            xi: crate::omega::inverse_omega_calc(0.95, 1.0),
+            q1: 1.0,
+            q2: 1.0,
+            fixed_phi: None,
+        };
+        let mut unused = Unused;
+        // A mapped grid is rejected before assembly. The state is
+        // built on a uniform grid with the same cell counts, so its
+        // flat length matches the mapped grid's and the length check
+        // passes; `solve` rejects the grid before reading any values.
+        let map = Map::Sinh {
+            scale: 1.0,
+            width: 0.5,
+        };
+        let rho = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
+        let z = Axis::new(12, map, Edge::Symmetry, Edge::Outer, Order::Four).unwrap();
+        let mapped = Grid2d::new(rho, z, Order::Four).unwrap();
+        let uniform_12 = Grid2d::uniform(12, 12, 0.25, 0.25, Order::Four).unwrap();
+        let mut state =
+            crate::initial::initial_guess(&uniform_12, &crate::initial::InitialGuess::l1_smoke());
+        assert!(matches!(
+            solve(
+                &mut unused,
+                &mapped,
+                &mut state,
+                &params,
+                &NewtonConfig::default()
+            ),
+            Err(NewtonError::Assembly(AssemblyError::NonUniformBoundary))
+        ));
+        // A state built for a smaller grid is rejected by length.
+        let grid_8 = Grid2d::uniform(8, 8, 0.25, 0.25, Order::Four).unwrap();
+        let mut state_8 =
+            crate::initial::initial_guess(&grid_8, &crate::initial::InitialGuess::l1_smoke());
+        let grid_10 = Grid2d::uniform(10, 10, 0.25, 0.25, Order::Four).unwrap();
+        assert!(matches!(
+            solve(
+                &mut unused,
+                &grid_10,
+                &mut state_8,
+                &params,
+                &NewtonConfig::default()
+            ),
+            Err(NewtonError::Assembly(AssemblyError::Length { .. }))
+        ));
     }
 }

@@ -9,8 +9,8 @@
 //! are filled by even reflection (corner, axis, equator — in the C's
 //! order), and the `scale_u*` factors (default 1.0) apply afterwards.
 
-use rbs_core::fields::FieldSet;
-use rbs_core::grid::Grid2d;
+use rbs_core::field::{Field, FieldSet};
+use rbs_core::mesh::{Grid2d, Map};
 
 /// Ansatz + scaling parameters of the from-scratch initial guess.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,7 +67,7 @@ impl SolveState {
     /// followed by the frequency slot.
     #[must_use]
     pub fn to_flat(&self) -> Vec<f64> {
-        let mut u = Vec::with_capacity(self.fields.len() + 1);
+        let mut u = Vec::with_capacity(self.fields.as_slice().len() + 1);
         u.extend_from_slice(self.fields.as_slice());
         u.push(self.xi);
         u
@@ -80,31 +80,41 @@ impl SolveState {
     /// Panics if `du` is not the flat state length.
     #[allow(clippy::missing_panics_doc)]
     pub fn axpy(&mut self, alpha: f64, du: &[f64]) {
-        assert_eq!(du.len(), self.fields.len() + 1, "update length");
+        let n_values = self.fields.as_slice().len();
+        assert_eq!(du.len(), n_values + 1, "update length");
         let fields = self.fields.as_mut_slice();
         for (v, d) in fields.iter_mut().zip(du) {
             *v += alpha * d;
         }
-        self.xi += alpha * du[self.fields.len()];
+        self.xi += alpha * du[n_values];
     }
 }
 
 /// Build the from-scratch initial state (`initial_guess` of
 /// `src/initial.c`, `readInitialData == 0` path).
 ///
+/// The ansatz assumes a uniform grid with the C solver's edges
+/// (`Grid2d::uniform`).
+///
 /// # Panics
 ///
 /// Panics if the grid is smaller than the ansatz needs (the C indexing
-/// would underflow first).
+/// would underflow first). In debug builds it also panics on a mapped
+/// (non-uniform) grid, which the ansatz does not support.
 #[allow(clippy::missing_panics_doc)]
 #[must_use]
 pub fn initial_guess(grid: &Grid2d, ansatz: &InitialGuess) -> SolveState {
+    debug_assert!(
+        matches!(grid.rho().map(), Map::Uniform { .. })
+            && matches!(grid.z().map(), Map::Uniform { .. }),
+        "initial_guess needs uniform axes"
+    );
     let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());
     let mut fields = FieldSet::zeros(grid);
 
     // Fields 0..3 (log alpha, beta, log h, log a): zero everywhere.
-    for k in 0..4 {
-        fields.field_mut(k).fill(0.0);
+    for field in [Field::LogAlpha, Field::Beta, Field::LogH, Field::LogA] {
+        fields[field].fill(0.0);
     }
 
     // Omega: u[w_idx] = inverse_omega_calc(scale_u6 * w0, m).
@@ -117,9 +127,9 @@ pub fn initial_guess(grid: &Grid2d, ansatz: &InitialGuess) -> SolveState {
     let two_over_sqrt_pi = 2.0 / std::f64::consts::PI.sqrt();
     let l = ansatz.l;
     for i in g..nr {
-        let r = grid.r(i);
+        let r = grid.rho().coordinate()[i];
         for j in g..nz {
-            let z = grid.z(j);
+            let z = grid.z().coordinate()[j];
             let rr = (r * r + z * z).sqrt();
             let core = ansatz.psi0
                 * (-0.5 * r * r / (ansatz.sigma_r * ansatz.sigma_r)).exp()
@@ -127,59 +137,62 @@ pub fn initial_guess(grid: &Grid2d, ansatz: &InitialGuess) -> SolveState {
             let tail = ansatz.psi0 * (-chi * rr).exp()
                 / rr.powi(i32::try_from(l + 1).expect("l + 1 fits i32"))
                 * (0.5 + 0.5 * libm::erf(2.0 * (rr - ansatz.r_ext) / two_over_sqrt_pi));
-            fields.set(4, grid.idx(i, j), core + tail);
+            fields[Field::Psi][grid.idx(i, j)] = core + tail;
         }
     }
 
     // Lambda: the regularity form (zero for the flat metric), pinned
     // across the axis-adjacent rows like the C's `k` loop.
-    let k_axis = (0.5 / grid.dr() + f64::from(u32::try_from(g).expect("g fits u32")) - 0.5).floor();
+    let k_axis =
+        (0.5 / grid.rho().step() + f64::from(u32::try_from(g).expect("g fits u32")) - 0.5).floor();
     let k_axis = k_axis as usize;
     for i in k_axis..nr {
-        let r = grid.r(i);
+        let r = grid.rho().coordinate()[i];
         for j in g..nz {
             let idx = grid.idx(i, j);
-            let value =
-                ((2.0 * fields.at(3, idx)).exp() - (2.0 * fields.at(2, idx)).exp()) / (r * r);
-            fields.set(5, idx, value);
+            let value = ((2.0 * fields[Field::LogA][idx]).exp()
+                - (2.0 * fields[Field::LogH][idx]).exp())
+                / (r * r);
+            fields[Field::Lambda][idx] = value;
         }
     }
+    let lambda = &mut fields[Field::Lambda];
     for i in 0..k_axis {
         for j in g..nz {
-            fields.set(5, grid.idx(i, j), fields.at(5, grid.idx(k_axis, j)));
+            lambda[grid.idx(i, j)] = lambda[grid.idx(k_axis, j)];
         }
     }
 
     // Ghost fills in the C's order: corner, axis, equator (all fields
     // are even).
-    for k in 0..6 {
+    for field in Field::ALL {
+        let values = &mut fields[field];
         for i in 0..g {
             for j in 0..g {
-                let mirror = grid.idx(2 * g - 1 - i, 2 * g - 1 - j);
-                fields.set(k, grid.idx(i, j), fields.at(k, mirror));
+                values[grid.idx(i, j)] = values[grid.idx(2 * g - 1 - i, 2 * g - 1 - j)];
             }
         }
     }
-    for k in 0..6 {
+    for field in Field::ALL {
+        let values = &mut fields[field];
         for i in 0..g {
             for j in g..nz {
-                let mirror = grid.idx(2 * g - 1 - i, j);
-                fields.set(k, grid.idx(i, j), fields.at(k, mirror));
+                values[grid.idx(i, j)] = values[grid.idx(2 * g - 1 - i, j)];
             }
         }
     }
-    for k in 0..6 {
+    for field in Field::ALL {
+        let values = &mut fields[field];
         for i in g..nr {
             for j in 0..g {
-                let mirror = grid.idx(i, 2 * g - 1 - j);
-                fields.set(k, grid.idx(i, j), fields.at(k, mirror));
+                values[grid.idx(i, j)] = values[grid.idx(i, 2 * g - 1 - j)];
             }
         }
     }
 
     // Scale the fields (the frequency was scaled already).
-    for (k, scale) in ansatz.scales.iter().take(6).enumerate() {
-        for v in fields.field_mut(k).iter_mut() {
+    for (field, scale) in Field::ALL.into_iter().zip(&ansatz.scales) {
+        for v in &mut fields[field] {
             *v *= scale;
         }
     }
@@ -190,22 +203,29 @@ pub fn initial_guess(grid: &Grid2d, ansatz: &InitialGuess) -> SolveState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbs_core::stencil::Order;
 
     /// The smoke ansatz at a few sample points, checked against the
     /// C formulas evaluated by hand.
     #[test]
     fn ansatz_matches_the_c_formulas() {
-        let grid = Grid2d::new(12, 12, 2, 0.25, 0.25);
+        let grid = Grid2d::uniform(10, 10, 0.25, 0.25, Order::Four).expect("valid grid");
         let state = initial_guess(&grid, &InitialGuess::l1_smoke());
         // Metric fields are identically zero (flat), lambda zero.
-        for k in [0, 1, 2, 3, 5] {
+        for field in [
+            Field::LogAlpha,
+            Field::Beta,
+            Field::LogH,
+            Field::LogA,
+            Field::Lambda,
+        ] {
             assert!(
-                state.fields.field(k).iter().all(|&v| v == 0.0),
-                "field {k} not flat"
+                state.fields[field].iter().all(|&v| v == 0.0),
+                "field {field} not flat"
             );
         }
         // Ghost cells mirror the interior (even parity in both axes).
-        let v = |i: usize, j: usize| state.fields.at(4, grid.idx(i, j));
+        let v = |i: usize, j: usize| state.fields[Field::Psi][grid.idx(i, j)];
         // Axis: i = 0 mirrors i = 3, i = 1 mirrors i = 2.
         assert_eq!(v(0, 5), v(3, 5));
         assert_eq!(v(1, 5), v(2, 5));
@@ -223,16 +243,16 @@ mod tests {
     /// against the C formulas evaluated independently.
     #[test]
     fn ansatz_tail_dominates_beyond_rext() {
-        let grid = Grid2d::new(70, 70, 2, 0.25, 0.25);
+        let grid = Grid2d::uniform(68, 68, 0.25, 0.25, Order::Four).expect("valid grid");
         let state = initial_guess(&grid, &InitialGuess::l1_smoke());
         let (i, j) = (66, 66); // r = z ~ 16.1, rr ~ 22.8 > rExt = 12
-        let (r, z) = (grid.r(i), grid.z(j));
+        let (r, z) = (grid.rho().coordinate()[i], grid.z().coordinate()[j]);
         let rr = (r * r + z * z).sqrt();
         let chi = (1.0_f64 - 0.95 * 0.95).sqrt();
         let core = 0.01 * (-0.5 * r * r / 16.0).exp() * (-0.5 * z * z / 16.0).exp();
         let tail = 0.01 * (-chi * rr).exp() / rr.powi(2);
         let expect = core + tail;
-        let got = state.fields.at(4, grid.idx(i, j));
+        let got = state.fields[Field::Psi][grid.idx(i, j)];
         assert!(
             (got - expect).abs() / expect.abs() < 1e-9,
             "got {got}, expect {expect} (core {core}, tail {tail})"

@@ -43,11 +43,10 @@
 //! state mismatches ~2k entries — so the fixture state mirrors the
 //! ghosts, exactly like every state the Newton iteration produces.
 
-use rbs_core::fields::FieldSet;
-use rbs_core::grid::Grid2d;
-use rbs_elliptic::assembly::{
-    assemble_jacobian, nnz_jacobian_4th, JacobianPattern, ProblemParams, Workspace,
-};
+use rbs_core::field::FieldSet;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
+use rbs_elliptic::assembly::{nnz_jacobian_4th, Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::SolveState;
 
 /// Values agree to this tolerance, relative to the largest reference
@@ -87,17 +86,12 @@ fn fixedphi_jacobian_matches_the_c_dump() {
     let u_c = read_f64s(&fixture("u_dump.txt"));
 
     // The spec echo: NrInterior = NzInterior = 6 -> totals of 10.
-    let grid = Grid2d::new(10, 10, 2, 0.25, 0.25);
+    let grid = Grid2d::uniform(8, 8, 0.25, 0.25, Order::Four).expect("valid grid");
     let dim = grid.dim();
     let nrows = 6 * dim + 1;
     assert_eq!(u_c.len(), nrows, "state dump length");
 
-    let mut fields = FieldSet::zeros(&grid);
-    for k in 0..6 {
-        fields
-            .field_mut(k)
-            .copy_from_slice(&u_c[k * dim..(k + 1) * dim]);
-    }
+    let fields = FieldSet::from_vec(&grid, u_c[..6 * dim].to_vec()).expect("six fields");
     let state = SolveState {
         fields,
         xi: u_c[6 * dim],
@@ -113,7 +107,7 @@ fn fixedphi_jacobian_matches_the_c_dump() {
 
     // Pattern first: nnz must be the C's counting formula, then the
     // row pointers and column indices identical.
-    let pattern = JacobianPattern::build(&grid, &params);
+    let pattern = JacobianPattern::new(&grid, &params).expect("order-4 pattern");
     assert_eq!(
         pattern.nnz(),
         nnz_jacobian_4th(6, 6),
@@ -121,8 +115,10 @@ fn fixedphi_jacobian_matches_the_c_dump() {
     );
     assert_eq!(pattern.nnz(), a_c.len(), "nnz vs the C dump");
 
-    let mut ws = Workspace::new(&grid);
-    let jac = assemble_jacobian(&grid, &state.fields, &params, &mut ws);
+    let mut assembler = Assembler::new(&grid).expect("order-4 assembler");
+    let jac = assembler
+        .jacobian(&state.fields, &params)
+        .expect("jacobian assembly");
 
     let row_ptrs: Vec<usize> = ia_c.iter().map(|&v| v - 1).collect();
     assert_eq!(row_ptrs.len(), jac.row_ptrs.len(), "ia length");
@@ -196,6 +192,8 @@ fn fixedphi_jacobian_matches_the_c_dump() {
     // verified above via the dump equality; assert the residual's
     // omega row is identically zero to complete the constraint
     // semantics (`f[w_idx] = 0` of src/rhs.c).
-    let f = rbs_elliptic::assembly::assemble_residual(&grid, &state.fields, &params, &mut ws);
+    let f = assembler
+        .residual(&state.fields, &params)
+        .expect("residual assembly");
     assert_eq!(f[w_idx], 0.0, "the omega constraint residual");
 }

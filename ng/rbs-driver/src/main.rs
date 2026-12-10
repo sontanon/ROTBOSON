@@ -7,7 +7,8 @@
 //! slice and prints the Newton monitoring table; TOML campaign parsing,
 //! continuation and output staging are SAN-65.
 
-use rbs_core::grid::Grid2d;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
 use rbs_elliptic::assembly::ProblemParams;
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonStatus};
@@ -17,7 +18,12 @@ fn main() {
     // The vertical-slice spec: l=1, w=0.95, N=64, dr=dz=0.25, order 4
     // (configs/l1_smoke_ci.toml).
     let n = 64;
-    let grid = Grid2d::new(n + 4, n + 4, 2, 0.25, 0.25);
+    // The v2 grid counts real cells: the n interior points plus the
+    // two outer boundary cells (`n_cells = NrInterior + ghost`).
+    let grid = Grid2d::uniform(n + 2, n + 2, 0.25, 0.25, Order::Four).unwrap_or_else(|err| {
+        eprintln!("rbs-driver: invalid grid: {err}");
+        std::process::exit(70);
+    });
     let params = ProblemParams {
         l: 1,
         m: 1.0,
@@ -39,7 +45,7 @@ fn main() {
         &NewtonConfig::default(),
     )
     .unwrap_or_else(|err| {
-        eprintln!("rbs-driver: linear backend failure: {err}");
+        eprintln!("rbs-driver: solve failed: {err}");
         std::process::exit(70);
     });
     for entry in &log {

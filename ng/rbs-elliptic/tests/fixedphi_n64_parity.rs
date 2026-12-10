@@ -40,11 +40,10 @@
 //! CARGO_HOME=<cache> cargo test --release -p rbs-elliptic -- --ignored
 //! ```
 
-use rbs_core::fields::FieldSet;
-use rbs_core::grid::Grid2d;
-use rbs_elliptic::assembly::{
-    assemble_residual, nnz_jacobian_4th, JacobianPattern, ProblemParams, Workspace,
-};
+use rbs_core::field::{Field, FieldSet};
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
+use rbs_elliptic::assembly::{nnz_jacobian_4th, Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonStatus};
 use rbs_linalg::faer_lu::FaerSparseLu;
@@ -125,7 +124,7 @@ fn assert_fields_match_oracle(fix: &Fixture, fields: &FieldSet, dim: usize) {
     for (k, name) in names.iter().enumerate() {
         let oracle = &fix.fields[k];
         assert_eq!(oracle.len(), dim, "{name} length");
-        let mine = fields.field(k);
+        let mine = &fields[Field::ALL[k]];
         let scale = oracle.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let max_abs = mine
             .iter()
@@ -153,7 +152,7 @@ fn assert_fields_match_oracle(fix: &Fixture, fields: &FieldSet, dim: usize) {
 /// The grid and params of the canonical fixedPhi spec (the smoke
 /// grid/ansatz with the constraint row flipped).
 fn fixedphi_grid() -> Grid2d {
-    Grid2d::new(68, 68, 2, 0.25, 0.25)
+    Grid2d::uniform(66, 66, 0.25, 0.25, Order::Four).expect("valid grid")
 }
 
 fn fixedphi_params(xi: f64) -> ProblemParams {
@@ -176,7 +175,7 @@ fn oracle_seeded_state(grid: &Grid2d) -> SolveState {
     let mut fields = FieldSet::zeros(grid);
     for k in 0..6 {
         assert_eq!(seed.fields[k].len(), dim, "seed field {k} length");
-        fields.field_mut(k).copy_from_slice(&seed.fields[k]);
+        fields[Field::ALL[k]].copy_from_slice(&seed.fields[k]);
     }
     SolveState {
         fields,
@@ -202,18 +201,20 @@ fn n64_l1_fixedphi_fixed_point_seeded_matches_the_c_oracle() {
 
     // The pattern with the pin column: total nnz must stay the C's
     // `nnz_jacobian` (the omega row has one entry either way).
-    let pattern = JacobianPattern::build(&grid, &params);
+    let pattern = JacobianPattern::new(&grid, &params).expect("order-4 pattern");
     assert_eq!(pattern.nnz(), nnz_jacobian_4th(64, 64));
 
     // The pin: the seed's psi at (2,2) is the constraint value.
-    let pin_seed = state.fields.at(4, grid.idx(PIN.0, PIN.1));
+    let pin_seed = state.fields[Field::Psi][grid.idx(PIN.0, PIN.1)];
     eprintln!("pin value psi(2,2) = {pin_seed:.17e}");
 
     // Seed parity: the oracle's converged star is a fixed point, so
     // the residual must sit at the oracle's final level (~1e-16
     // per-field RMS).
-    let mut ws = Workspace::new(&grid);
-    let f0 = assemble_residual(&grid, &state.fields, &params, &mut ws);
+    let mut assembler = Assembler::new(&grid).expect("order-4 assembler");
+    let f0 = assembler
+        .residual(&state.fields, &params)
+        .expect("residual assembly");
     for k in 0..6 {
         let rms = (f0[k * dim..(k + 1) * dim])
             .iter()
@@ -268,7 +269,7 @@ fn n64_l1_fixedphi_fixed_point_seeded_matches_the_c_oracle() {
 
     // The pin held through the solve (the constraint row forces
     // du_psi(pin) = 0 exactly).
-    let pin_solved = state.fields.at(4, grid.idx(PIN.0, PIN.1));
+    let pin_solved = state.fields[Field::Psi][grid.idx(PIN.0, PIN.1)];
     eprintln!(
         "pin psi(2,2): solved {pin_solved:.17e} vs seed {pin_seed:.17e}, drift {:.3e}",
         (pin_solved - pin_seed).abs()

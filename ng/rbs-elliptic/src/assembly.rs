@@ -2417,7 +2417,7 @@ mod reference_v1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::initial::{initial_guess, InitialGuess, SolveState};
+    use crate::initial::{initial_guess, InitialGuess};
 
     fn smoke_params() -> ProblemParams {
         ProblemParams {
@@ -2430,8 +2430,24 @@ mod tests {
         }
     }
 
-    fn smoke_state(grid: &Grid2d) -> SolveState {
-        initial_guess(grid, &InitialGuess::l1_smoke())
+    /// A test state as v1 fields, for the facade and the v1 reference.
+    /// Deleted with the facade in NR-23.
+    struct V1State {
+        /// The six fields in the v1 layout.
+        fields: FieldSet,
+    }
+
+    /// The smoke ansatz on the v1 `grid`: `initial_guess` builds it on
+    /// the equivalent v2 grid, and one copy carries it into a v1 field
+    /// set (the two layouts are identical, `field.rs` `layout_matches_v1`).
+    fn smoke_state(grid: &Grid2d) -> V1State {
+        let grid_v2 = uniform_grid_from_v1(grid).expect("an order-4 test grid");
+        let state = initial_guess(&grid_v2, &InitialGuess::l1_smoke());
+        let mut fields = FieldSet::zeros(grid);
+        fields
+            .as_mut_slice()
+            .copy_from_slice(state.fields.as_slice());
+        V1State { fields }
     }
 
     /// The pattern walk must reproduce the C's `nnz_jacobian` counting
@@ -2663,7 +2679,7 @@ mod tests {
     /// ghosts even-mirrored -- nonzero derivatives and cross terms,
     /// on the manifold the v2 sweeps agree on (they never read input
     /// ghosts).
-    fn entrywise_state(grid: &Grid2d, rich: bool) -> SolveState {
+    fn entrywise_state(grid: &Grid2d, rich: bool) -> V1State {
         let mut state = smoke_state(grid);
         if rich {
             let (nr, nz, g) = (grid.nr_total(), grid.nz_total(), grid.ghost());

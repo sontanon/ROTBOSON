@@ -51,10 +51,10 @@
 //!   but any coarser grid or backend change must re-run this gate
 //!   (faer 0.24.4; see the SAN-62 report and the ng-spike verdict).
 
-use rbs_core::grid::Grid2d;
-use rbs_elliptic::assembly::{
-    assemble_jacobian, assemble_residual, JacobianPattern, ProblemParams, Workspace,
-};
+use rbs_core::field::Field;
+use rbs_core::mesh::Grid2d;
+use rbs_core::stencil::Order;
+use rbs_elliptic::assembly::{Assembler, JacobianPattern, ProblemParams};
 use rbs_elliptic::initial::{initial_guess, InitialGuess, SolveState};
 use rbs_elliptic::newton::{solve, NewtonConfig, NewtonEvent, NewtonStatus};
 use rbs_linalg::faer_lu::FaerSparseLu;
@@ -130,7 +130,9 @@ fn n64_l1_smoke_matches_the_c_oracle() {
     assert_eq!(fix.nz_total, 68);
     assert_eq!(fix.fields.len(), 6);
 
-    let grid = Grid2d::new(fix.nr_total, fix.nz_total, 2, 0.25, 0.25);
+    // v2 counts real cells: the fixture totals minus the 2 ghost layers.
+    let grid = Grid2d::uniform(fix.nr_total - 2, fix.nz_total - 2, 0.25, 0.25, Order::Four)
+        .expect("valid grid");
     let params = ProblemParams {
         l: 1,
         m: 1.0,
@@ -143,8 +145,10 @@ fn n64_l1_smoke_matches_the_c_oracle() {
 
     // Initial-residual parity: the ansatz residual RMS per field must
     // reproduce the oracle's logged values to the printed precision.
-    let mut ws = Workspace::new(&grid);
-    let f0 = assemble_residual(&grid, &state.fields, &params, &mut ws);
+    let mut assembler = Assembler::new(&grid).expect("order-4 assembler");
+    let f0 = assembler
+        .residual(&state.fields, &params)
+        .expect("residual assembly");
     let dim = grid.dim();
     for (k, expect) in ORACLE_INITIAL_NORMS.iter().enumerate() {
         let rms = (f0[k * dim..(k + 1) * dim])
@@ -162,7 +166,9 @@ fn n64_l1_smoke_matches_the_c_oracle() {
     // Linear-backend sanity on the real first Newton system (the
     // ng-spike faer verdict makes this check mandatory).
     {
-        let jac = assemble_jacobian(&grid, &state.fields, &params, &mut ws);
+        let jac = assembler
+            .jacobian(&state.fields, &params)
+            .expect("jacobian assembly");
         let mut backend = FaerSparseLu::new();
         backend.factor(&jac).expect("faer factorization");
         let x = backend.solve(&f0).expect("faer solve");
@@ -248,7 +254,7 @@ fn n64_l1_smoke_matches_the_c_oracle() {
     for (k, name) in names.iter().enumerate() {
         let oracle = &fix.fields[k];
         assert_eq!(oracle.len(), dim, "{name} length");
-        let mine = state.fields.field(k);
+        let mine = &state.fields[Field::ALL[k]];
         let scale = oracle.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let mut max_abs = 0.0_f64;
         let mut worst_point_rel = 0.0_f64;
@@ -292,7 +298,7 @@ fn n64_l1_smoke_matches_the_c_oracle() {
         "omega drifted: {w} vs {}",
         fix.omega
     );
-    let _ = JacobianPattern::build(&grid, &params);
+    let _ = JacobianPattern::new(&grid, &params).expect("order-4 pattern");
 
     // The tight solution pin at the deeper exit: epsilon = 1e-12 (the
     // same spec, the QNERR Theta-increase restart the C oracle walks
@@ -334,7 +340,7 @@ fn n64_l1_smoke_matches_the_c_oracle() {
     let mut worst_abs12 = 0.0_f64;
     for (k, name) in names.iter().enumerate() {
         let oracle = &fix.fields[k];
-        let mine = state12.fields.field(k);
+        let mine = &state12.fields[Field::ALL[k]];
         let scale = oracle.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let mut max_abs = 0.0_f64;
         for idx in 0..dim {

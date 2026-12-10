@@ -515,6 +515,43 @@ impl Grid2d {
         Ok(Grid2d { rho, z, order })
     }
 
+    /// A uniform grid with the C solver's edges: symmetry at low indices
+    /// and the outer boundary at high indices on both axes, steps
+    /// `step_rho` and `step_z`.
+    ///
+    /// `n_cells_rho` and `n_cells_z` count real cells, ghosts excluded. To
+    /// reproduce a C run with `NrInterior` interior points, pass
+    /// `NrInterior + g` (see [`Axis`]): the A0 run, `NrInterior = 64` at
+    /// order 4, is `Grid2d::uniform(66, 66, 0.25, 0.25, Order::Four)`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Axis::new`]: [`GridError::TooFewCells`] if either
+    /// count is below `order + 4`, and [`GridError::InvalidStep`] if a
+    /// step is not a finite number above zero.
+    pub fn uniform(
+        n_cells_rho: usize,
+        n_cells_z: usize,
+        step_rho: f64,
+        step_z: f64,
+        order: Order,
+    ) -> Result<Self, GridError> {
+        let axis = |n_cells: usize, step: f64| {
+            Axis::new(
+                n_cells,
+                Map::Uniform { step },
+                Edge::Symmetry,
+                Edge::Outer,
+                order,
+            )
+        };
+        Grid2d::new(
+            axis(n_cells_rho, step_rho)?,
+            axis(n_cells_z, step_z)?,
+            order,
+        )
+    }
+
     /// The ρ axis (first index `i`).
     pub fn rho(&self) -> &Axis {
         &self.rho
@@ -698,6 +735,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn uniform_constructor_matches_two_uniform_axes() {
+        let built = Grid2d::uniform(66, 10, 0.25, 0.5, Order::Four).unwrap();
+        assert_eq!(built, grid(66, 10, 0.25, 0.5));
+        assert_eq!((built.nr_total(), built.nz_total()), (68, 12));
+        let error = Grid2d::uniform(66, 7, 0.25, 0.5, Order::Four).unwrap_err();
+        assert!(matches!(error, GridError::TooFewCells { n_cells: 7, .. }));
+        assert!(matches!(
+            Grid2d::uniform(66, 66, 0.0, 0.25, Order::Four),
+            Err(GridError::InvalidStep(_))
+        ));
     }
 
     #[test]
